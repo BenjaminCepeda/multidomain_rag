@@ -1,0 +1,91 @@
+# MEMORY.md · Memoria transaccional del proyecto
+
+Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (índice en [[.ai-wiki/00-spec-matrix]]). Idioma de conversación: español; ramas/commits/PR: inglés.
+
+---
+
+## 1. Estado del proyecto (2026-12-17)
+
+| Campo | Valor |
+|---|---|
+| Rama de trabajo | `docs/legacy-architecture-baseline` (creada desde `develop`) |
+| Propósito de la rama | Levantamiento técnico y línea base SAD/Wiki; sin cambios de comportamiento |
+| Base de código | `develop` @ `36fc5cc` (merge PR #44, gobernanza base) |
+| Wiki | 9 nodos en `.ai-wiki/`; 50 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
+| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado |
+| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ⚠️ roja por cobertura |
+| Pruebas | 147/147 pasan; cobertura 69.35% < 80% |
+| PR | Pendiente: rama pusheada, PR lo crea y fusiona el Arquitecto |
+
+---
+
+## 2. Bitácora transaccional
+
+| Fecha | Acción | Resultado |
+|---|---|---|
+| 2026-12-17 | Verificación obligatoria previa: `MEMORY.md` ausente, `.ai-wiki/` vacía, `maas query list` = 0 nodos | Confirmado estado inicial |
+| 2026-12-17 | Confirmación de rama: se estaba en `develop`; creación de `docs/legacy-architecture-baseline` desde `develop` | Gitflow cumplido |
+| 2026-12-17 | Ejecución de las cuatro compuertas antes de cualquier cambio | `ruff`/`format`/`mypy` verdes; `pytest` rojo por `--cov-fail-under=80` (69.35%) |
+| 2026-12-17 | Escalado al Arquitecto ante tensión entre "solo documentación" y "superar compuertas" | Decisión: documentar la brecha; no añadir pruebas, no bajar umbral, no tocar lógica |
+| 2026-12-17 | Inspección de domino, aplicación, infraestructura, presentación, configuración y tests | Línea base capturada en `.ai-wiki/spec-legacy-baseline.md` |
+| 2026-12-17 | Migración de `multidomain_rag.spec.md` a `.ai-wiki/spec-architecture-target.md` con banner de advertencia | Markdown centralizado en la wiki |
+| 2026-12-17 | Creación de 8 nodos SAD + matriz; wikilinks cruzados y anclas `Spec anchor` en 28 módulos | Trazabilidad código ↔ especificación |
+| 2026-12-17 | `maas sync .ai-wiki`: 9 nodos, 50 enlaces, sin colgantes ni aislados | Grafo sincronizado |
+| 2026-12-17 | Actualización de `README.md` y creación de `MEMORY.md` | Documentación para humanos y memoria alineadas |
+
+---
+
+## 3. Hallazgos del levantamiento
+
+1. **Arquitectura real:** hexagonal en gran medida; el dominio no importa otras capas, pero los casos de uso importan `Settings` y `QdrantAdapter` importa el adaptador de embeddings (deuda D-08).
+2. **Contratos vigentes:** 5 puertos, 8 objetos de valor, 5 DTOs y una jerarquía de 5 errores de dominio; contrato LLM OpenAI-compatible con `json_schema` estricto para el router; colección Qdrant híbrida dense+sparse (detalle en [[.ai-wiki/spec-contracts-schemas]]).
+3. **Multimodalidad vigente:** pipeline de ingesta visual con derivados y receta canónica de embedding; orquestación con intención visual determinista, evidencia re-puntuada y fallbacks; audio limitado a transcripción que rellena texto.
+4. **SAD objetivo desactualizada:** sus secciones 8–9 afirman "sin pruebas", `requirements.txt` y `os.getenv` generalizado; la realidad es `uv`, 147 pruebas y `Settings` centralizado (salvo 3 excepciones). Se conserva con banner; no se reescribió su contenido.
+5. **Brecha de cobertura:** los módulos sin cubrir son principalmente `web_app.py`, `qdrant_adapter.py`, `stt_adapter.py`, `embedding_adapter.py`, `composition/root.py`, `device_factory.py` y `ui_state_presenter.py`.
+6. **Deuda funcional alta:** `min_score` ignorado en búsqueda, `exists_by_id` inerte, sparse query con texto vacío, selector de políticas inerte y ausencia de pruebas de integración/CI.
+7. **Estación local:** LM Studio en `/v1`, Qdrant con fallback local `.qdrant_data`, caché HF de ~4.3 GB, ffmpeg externo para pydub, CPU fallback y concurrencia LLM=1.
+
+---
+
+## 4. Decisiones arquitectónicas observadas (no propuestas)
+
+- Inferencia local-first por HTTP; Qdrant como único almacén con fallback local; búsqueda híbrida con RRF.
+- Identidad determinista (UUID5 + SHA-256 enmascarado); router fail-open con circuit breaker; intención visual determinista con prioridad sobre el LLM.
+- Receta canónica separada para embeddings visuales; derivados visuales generados en ingesta; compuerta `attach_images` y presupuestos duros de payload.
+- Telemetría Zero-Log por turno; reparación determinista de citas; `Settings` + `CompositionRoot` como fuente y constructor único.
+
+Registro completo: [[.ai-wiki/spec-adr-observed]].
+
+---
+
+## 5. Decisiones tomadas en esta iteración
+
+1. **No modificar comportamiento:** la rama es de levantamiento; solo se añadieron comentarios `Spec anchor` y documentación.
+2. **Centralizar Markdown:** la SAD raíz se migró a `.ai-wiki/`; fuera de la wiki quedan `README.md` y `AGENTS.md`.
+3. **Cobertura:** escalado al Arquitecto y decisión de documentar D-01 sin cambiar código, pruebas ni umbrales.
+4. **Wikilinks:** se usan IDs con prefijo `.ai-wiki/` porque `maas sync .ai-wiki` genera nodos con ese prefijo. Los enlaces en ambos sentidos producen ciclos reportados por `maas check`; se aceptan como consecuencia de la bidireccionalidad exigida.
+
+---
+
+## 6. Pendientes técnicos (priorizados)
+
+| Orden | Pendiente | Referencia |
+|---|---|---|
+| 1 | Cerrar D-01: pruebas de caracterización e integración hasta ≥80% (rama propia, TDD) | [[.ai-wiki/spec-testing-quality]] |
+| 2 | Corregir D-02/D-03/D-04 en `QdrantAdapter` (min_score, exists_by_id, sparse query) | [[.ai-wiki/spec-technical-debt]] |
+| 3 | Implementar o retirar el selector de políticas de ingesta (D-05/D-06) | [[.ai-wiki/spec-legacy-baseline]] |
+| 4 | Extraer `SearchManualsUseCase` / `SynthesizeResponseUseCase` y `IChunker` (D-12) | [[.ai-wiki/spec-architecture-target]] |
+| 5 | Centralizar `os.getenv` y reforzar regla de dependencias (D-07/D-08/D-11) | [[.ai-wiki/spec-contracts-schemas]] |
+| 6 | `.env.example`, CI con las cuatro compuertas y fixture mínimo (D-13/D-16/D-17) | [[.ai-wiki/spec-local-environment]] |
+| 7 | Definir alcance de audio (D-09) y dependencias explícitas `fastembed`/`onnxruntime` (D-14/D-15) | [[.ai-wiki/spec-multimodal-flows]] |
+
+---
+
+## 7. Protocolo de cierre de cada iteración
+
+1. Spec en `.ai-wiki/` + fila en [[.ai-wiki/00-spec-matrix]] antes de tocar código.
+2. TDD Red→Green→Refactor; `mypy --strict` sin errores.
+3. Cuatro compuertas `uv run --no-sync ...` en verde (o brecha documentada y aprobada).
+4. `maas sync .ai-wiki` y auditoría `maas check`.
+5. Actualizar este archivo y `README.md` en la misma iteración.
+6. `push` de la rama; el Arquitecto crea/fusiona el PR y retroalimenta.

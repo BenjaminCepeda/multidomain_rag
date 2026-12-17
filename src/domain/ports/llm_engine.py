@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-contracts-schemas]]
 # src/domain/ports/llm_engine.py
 from abc import ABC, abstractmethod
 from collections.abc import Sequence

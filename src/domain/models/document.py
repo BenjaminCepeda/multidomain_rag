@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-contracts-schemas]]
 # src/domain/models/document.py
 from collections.abc import Mapping
 from dataclasses import dataclass, field

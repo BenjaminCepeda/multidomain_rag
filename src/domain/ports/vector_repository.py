@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-contracts-schemas]]
 # src/domain/ports/vector_repository.py
 from abc import ABC, abstractmethod
 from collections.abc import Sequence

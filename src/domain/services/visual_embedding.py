@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]]
 """Canonical dense-embedding recipe for visual chunks.
 
 The ingestion adapter and the query-time re-scoring path must build the exact

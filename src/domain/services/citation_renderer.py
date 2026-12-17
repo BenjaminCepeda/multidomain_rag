@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]]
 """Deterministic post-processing of residual citation placeholders.
 
 Local models occasionally copy generic markers such as ``[Archivo, Pág 3]``

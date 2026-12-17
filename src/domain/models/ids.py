@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-contracts-schemas]]
 # src/domain/models/ids.py
 """Domain value objects for stable identifiers."""
 

@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-contracts-schemas]]
 # src/domain/models/embedding.py
 """Domain value object for an embedding vector."""
 

@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
 # src/infrastructure/adapters/local_llm_adapter.py
 import base64
 import io

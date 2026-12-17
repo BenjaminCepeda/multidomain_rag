@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-legacy-baseline]] · [[spec-local-environment]]
 import logging
 import sys
 

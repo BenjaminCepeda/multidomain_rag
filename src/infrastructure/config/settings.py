@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-local-environment]] · [[spec-legacy-baseline]]
 # src/infrastructure/config/settings.py
 from pathlib import Path
 

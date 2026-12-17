@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
 # src/infrastructure/adapters/stt_adapter.py
 import logging
 from typing import Any

@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
 # src/application/use_cases/manage_sources.py
 """Cascade purge of indexed sources and their physical artifacts.
 

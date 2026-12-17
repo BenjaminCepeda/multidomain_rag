@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-contracts-schemas]]
 """Immutable telemetry value objects shared across the application boundary.
 
 Every field is numeric, boolean or a short enum-like string. No field is

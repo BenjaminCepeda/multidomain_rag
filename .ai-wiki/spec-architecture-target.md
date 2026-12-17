@@ -1,3 +1,8 @@
+> [!NOTE]
+> **SAD objetivo (v1.0.0)** migrada desde `multidomain_rag.spec.md` para centralizar la verdad documental en `.ai-wiki/` según `AGENTS.md`.
+> Las secciones 8 y 9 describen un estado histórico anterior a las compuertas `uv` y ya no reflejan la línea base; para el estado real usar [[.ai-wiki/spec-legacy-baseline]].
+> Navegación: [[.ai-wiki/00-spec-matrix]] · [[.ai-wiki/spec-legacy-baseline]] · [[.ai-wiki/spec-contracts-schemas]] · [[.ai-wiki/spec-technical-debt]]
+
 # Software Architecture Document (SAD)
 
 ## Multidomain RAG Engine (`multidomain_rag`)

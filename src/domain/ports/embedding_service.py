@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-contracts-schemas]]
 # src/domain/ports/embedding_service.py
 from abc import ABC, abstractmethod
 from collections.abc import Sequence

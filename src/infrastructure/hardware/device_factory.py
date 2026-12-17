@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-local-environment]] · [[spec-technical-debt]]
 # src/infrastructure/hardware/device_factory.py
 from __future__ import annotations
 

@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
 # src/infrastructure/adapters/pymupdf_adapter.py
 """PyMuPDF extraction adapter with semantic context enrichment for visual assets."""
 

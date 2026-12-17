@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-contracts-schemas]]
 from abc import ABC, abstractmethod
 
 

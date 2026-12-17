@@ -27,6 +27,10 @@ class Settings(BaseSettings):
     # Kept for backwards compatibility; generation has its own budget below.
     llm_timeout_seconds: int = Field(default=180, ge=1)
     llm_context_max_chars_per_chunk: int = Field(default=900, ge=100, le=8000)
+    # Model lifecycle / 32GB RAM budget (SAD-02 §2.7, SAD-03 §10.1)
+    llm_heavy_model_mutual_exclusion: bool = Field(default=True)
+    llm_model_unload_on_role_switch: bool = Field(default=True)
+    ingest_peak_memory_budget_mb: int = Field(default=512, ge=128, le=32768)
 
     # --- Router governance ---
     # Classification of three options never needs a long completion: the

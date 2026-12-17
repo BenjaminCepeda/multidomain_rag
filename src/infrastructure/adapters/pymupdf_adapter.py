@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 MIN_TEXT_LENGTH = 50
 MAX_DOCUMENT_SUMMARY_CHARS = 600
-MAX_SURROUNDING_CHARS = 700
+MAX_SURROUNDING_CHARS = 280
 MAX_TITLE_CHARS = 140
 MAX_THEME_KEYWORDS = 8
 PROFILE_PAGE_LIMIT = 3
@@ -251,6 +251,15 @@ def _nearest_caption(blocks: Sequence[BlockInfo], top: float, bottom: float) -> 
     return fallback
 
 
+def _is_caption_line(text: str) -> bool:
+    stripped = text.strip()
+    lower = stripped.lower()
+    if len(stripped) > CAPTION_MAX_CHARS:
+        return False
+    head = lower[:40]
+    return any(hint in head for hint in _CAPTION_HINTS)
+
+
 def _surrounding_context(
     blocks: Sequence[BlockInfo],
     top: float | None,
@@ -258,25 +267,42 @@ def _surrounding_context(
     page_text: str,
     previous_text: str,
 ) -> str:
+    """Return a short, near context window for a figure.
+
+    Spec (SAD-04 §8.1): prefer the immediate previous paragraph when present,
+    keep the window short to reduce prefill/latency, and preserve traceability.
+    Includes a nearby caption/footer line when it is the closest preceding block.
+    """
     if top is not None and bottom is not None:
-        ranked = sorted(blocks, key=lambda block: _vertical_distance(block, top, bottom))
-        parts: list[str] = []
-        used = 0
-        for block in ranked:
-            excerpt = _normalize(block[4])
-            if not excerpt:
-                continue
-            remaining = MAX_SURROUNDING_CHARS - used
-            if remaining <= 0:
-                break
-            excerpt = excerpt[:remaining]
-            parts.append(excerpt)
-            used += len(excerpt) + 1
-        if parts:
-            return _normalize(" ".join(parts))
+        above = sorted(
+            [block for block in blocks if block[3] <= top + 2 and _normalize(block[4])],
+            key=lambda block: block[3],
+            reverse=True,
+        )
+        if above:
+            parts: list[str] = []
+            first = _normalize(above[0][4])
+            parts.append(first)
+            # If the closest preceding line is a caption/footer, also include the
+            # immediate previous paragraph (the actual context before the figure).
+            if _is_caption_line(first):
+                for block in above[1:]:
+                    candidate = _normalize(block[4])
+                    if not candidate or _is_caption_line(candidate):
+                        continue
+                    parts.insert(0, candidate)
+                    break
+            return _normalize(" ".join(parts))[:MAX_SURROUNDING_CHARS]
+
+        below = sorted(
+            [block for block in blocks if block[1] >= bottom - 2 and _normalize(block[4])],
+            key=lambda block: block[1],
+        )
+        if below:
+            return _normalize(below[0][4])[:MAX_SURROUNDING_CHARS]
     if page_text:
-        return page_text[:MAX_SURROUNDING_CHARS]
-    return previous_text[-MAX_SURROUNDING_CHARS:]
+        return _normalize(page_text)[:MAX_SURROUNDING_CHARS]
+    return _normalize(previous_text)[-MAX_SURROUNDING_CHARS:]
 
 
 def _build_visual_content(

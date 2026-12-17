@@ -653,7 +653,13 @@ class OrchestrateAgentUseCase:
         limit = self._settings.vision_max_images_per_turn
         min_similarity = self._settings.vision_evidence_min_similarity
 
-        visual_chunks = [c for c in chunks if c.is_visual and self._chunk_image_paths(c)]
+        visual_chunks = [
+            c
+            for c in chunks
+            if c.is_visual
+            and self._chunk_image_paths(c)
+            and str(c.metadata.get("visual_kind", "")).lower() != "decorative"
+        ]
         text_chunks = (
             []
             if visual_chunks

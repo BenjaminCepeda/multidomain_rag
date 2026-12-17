@@ -31,3 +31,9 @@ Volver a [[.ai-wiki/00-spec-matrix]] · Ver también [[.ai-wiki/spec-legacy-base
 | ADR-005 (config centralizada) | Parcial: tres `os.getenv` fuera de `Settings` (D-07) |
 
 Las decisiones aquí registradas son descriptivas; cualquier cambio de ellas requiere un nuevo ADR aprobado por el Arquitecto y entrada en [[.ai-wiki/00-spec-matrix]].
+
+## Acuerdos objetivo relacionados (no observados en código)
+
+- [[.ai-wiki/spec-architecture-target]] §2.7 — dos modelos (chat/visión) con exclusión mutua y presupuesto 32 GB RAM.
+- [[.ai-wiki/spec-multimodal-flows]] §8 — optimización de contexto visual y tipos visuales ampliados.
+- [[.ai-wiki/spec-contracts-schemas]] §10 — contratos esperados (clasificación visual, ciclo de vida de modelos, trazabilidad).

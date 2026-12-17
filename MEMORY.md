@@ -8,14 +8,14 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `feat/test-coverage-80` (creada desde `develop`) |
-| Propósito de la rama | Cierre de D-01: elevar cobertura de 69.35% a >=80% con pruebas aisladas |
+| Rama de trabajo | `docs/multimodal-spec-32gb` (creada desde `develop`) |
+| Propósito de la rama | Especificación SAD multimodal (2 modelos/32GB) y optimización de proceso existente; sin cambios en `src/` ni `tests/` |
 | Base de código | `develop` @ `36fc5cc` (merge PR #44, gobernanza base) |
 | Wiki | 9 nodos en `.ai-wiki/`; 50 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
 | Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado |
-| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ✅ (83.09%) |
-| Pruebas | 177/177 pasan; cobertura 83.09% >= 80% |
-| PR | Pendiente: rama pusheada, PR lo crea y fusiona el Arquitecto |
+| Compuertas | No ejecutadas (iteración solo documental/SAD; sin cambios en `src/` ni `tests/`) |
+| Pruebas | 177/177 pasan; cobertura 83.09% >= 80% (sin cambios en esta iteración) |
+| PR | Rama anterior mergeada (PR #46). PR de esta rama lo crea/fusiona el Arquitecto |
 
 ---
 
@@ -36,6 +36,7 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 ---
 
 | 2026-12-17 | Cierre D-01 en `feat/test-coverage-80`: 30 pruebas nuevas en 7 archivos (composición, presenter, STT, device factory, embedding, Qdrant, web app) | 177/177 pruebas, cobertura 83.09%, compuertas verdes |
+| 2026-12-17 | Especificación SAD multimodal en `docs/multimodal-spec-32gb` (solo `.ai-wiki/` + `MEMORY.md` + sync `maas`; sin `src/`/`tests/`) | Acuerdos registrados: 2 modelos chat/visión con exclusión mutua (32 GB RAM), contexto visual corto, tipos visuales ampliados, contratos esperados y trazabilidad |
 
 ## 3. Hallazgos del levantamiento
 

@@ -2,7 +2,7 @@
 
 Registro de contratos vigentes, definidos primero en tipos y puertos antes que en adaptadores. Toda modificación de firma debe actualizar este nodo y [[.ai-wiki/00-spec-matrix]] en la misma iteración.
 
-Volver a [[.ai-wiki/00-spec-matrix]] · Ver también [[.ai-wiki/spec-legacy-baseline]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-technical-debt]], [[.ai-wiki/spec-adr-observed]].
+Volver a [[.ai-wiki/00-spec-matrix]] · Ver también [[.ai-wiki/spec-legacy-baseline]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-architecture-target]], [[.ai-wiki/spec-technical-debt]], [[.ai-wiki/spec-adr-observed]].
 
 ## 1. Puertos del dominio (`src/domain/ports/`)
 
@@ -73,3 +73,84 @@ Prohibido registrar contenido de documentos, consultas, transcripciones, Base64 
 ## 9. Trazabilidad
 
 Los comentarios `Spec anchor: [[.ai-wiki/spec-contracts-schemas]]` en `src/domain/ports/**` y `src/domain/models/**` cierran el ciclo código → especificación. Los cambios de contrato requieren actualizar este nodo, [[.ai-wiki/spec-multimodal-flows]] y [[.ai-wiki/00-spec-matrix]] en la misma rama.
+
+## 10. Contratos esperados — acuerdos multimodales (2026-12-17, objetivo)
+
+Especificación **contract-first** para la evolución acordada. No implementada en código en esta iteración; cualquier implementación debe cumplir este contrato y actualizar esta sección + [[.ai-wiki/00-spec-matrix]] en la misma rama.
+
+### 10.1 Roles de modelo y configuración esperada
+
+| Campo (Settings/contrato de config) | Tipo esperado | Regla |
+|---|---|---|
+| `llm_model_chat` | `str` | Modelo activo para router/síntesis textual/fallback texto |
+| `llm_model_vision` | `str` | Modelo activo para interpretación visual y síntesis con imágenes |
+| `llm_chat_endpoint` / `llm_vision_endpoint` (o endpoint único con selector) | `str` | Permite resolver el rol; si es endpoint único, el runtime debe garantizar exclusión mutua de carga pesada |
+| `llm_heavy_model_mutual_exclusion` | `bool` (default `true`) | Prohíbe residencia simultánea chat pesado + visión pesada |
+| `llm_model_unload_on_role_switch` | `bool` (default `true`) | Descarga/libera modelo inactivo antes de activar el otro rol |
+| `ingest_peak_memory_budget_mb` | `int` (default `512`) | Presupuesto de contención de ingesta |
+
+### 10.2 Metadatos mínimos de trazabilidad visual (payload/chunk)
+
+Campos obligatorios en evidencia/chunk visual (existentes + reforzados):
+
+| Campo | Tipo | Obligatorio | Nota |
+|---|---|---:|---|
+| `source` | `str` | sí | Nombre/ruta lógica de origen |
+| `document_title` | `str` | sí | Título legible |
+| `page` | `int` | sí | Página 1-based |
+| `file_hash` | `str` | sí | SHA-256 del documento |
+| `image_sha256` | `str` | sí para visual | Hash del derivado/imagen referenciada |
+| `image_path` / `original_path` | `str` | sí para visual | Original |
+| `vision_path` | `str` | sí para visual | Derivado para VLM |
+| `thumb_path` | `str` | sí para visual | Miniatura UI |
+| `caption` / `image_title` | `str` | condicional | Caption/pie cercano o extraído visualmente |
+| `section` | `str` | recomendado | Sección/título cercano |
+
+### 10.3 Contrato esperado de clasificación visual
+
+Tipo esperado (dominio, nuevo VO/enum en implementación futura):
+
+```text
+VisualKind = enum { FIGURE, TABLE, FORMULA, CHART, DECORATIVE, UNKNOWN }
+VisualTreatment = enum { VLM_DEEP_ANALYSIS, STRUCTURED_EXTRACT, SKIP_DECORATIVE, FALLBACK_TEXT }
+```
+
+Campos esperados en resultado de clasificación/extracción:
+- `visual_kind: VisualKind`
+- `treatment: VisualTreatment`
+- `confidence: float` (0..1)
+- `reason: str` (código corto, sin contenido sensible)
+- `extracted_title_or_caption: str | None`
+- `context_window: str | None` (ventana corta: título sección + caption/pie + párrafo previo inmediato)
+- `trace`: `source`, `document_title`, `page`, `file_hash`, `image_sha256`
+
+Regla: `DECORATIVE` => `treatment=SKIP_DECORATIVE`, no llamada VLM, no evidencia visual de respuesta; ante duda de valor analítico no marcar decorativa.
+
+### 10.4 Contratos esperados por tipo visual
+
+| Tipo | Campos de salida esperados | Restricción |
+|---|---|---|
+| Tabla (`TABLE`) | `table_markdown` (headers+rows intactas), `table_summary?` | Prohibido truncado ciego que rompa filas/columnas; segmentar por filas con marcador explícito |
+| Fórmula (`FORMULA`) | `latex`, `variables[]` (`name`, `meaning?`, `unit?`), `context_note?` | LaTeX legible; variables/unidades solo si están en contexto cercano o visibles |
+| Gráfico (`CHART`) | `what_it_measures`, `axes_or_legend`, `main_trend_or_finding`, `evidence_refs` | Síntesis estructurada anclada a `document_title/page/source` |
+| Título/pie embebido | `extracted_title_or_caption`, `anchor_metadata` | Extraer desde imagen solo si falta texto previo externo; anclar con metadatos doc/página |
+| Decorativa (`DECORATIVE`) | `skip_reason` | Sin análisis VLM profundo; sin indexación como evidencia analítica |
+
+### 10.5 Puertos/servicios esperados (hexagonal)
+
+Sin romper puertos actuales; extensión prevista:
+
+| Puerto/servicio | Responsabilidad | Notas |
+|---|---|---|
+| `IVisualClassifier` (nuevo, dominio/puerto) | Clasificar `VisualKind` y `VisualTreatment` con confianza/regla conservadora | Determinista/heurístico primero; VLM solo cuando aplique |
+| `IVisualContextExtractor` (nuevo) | Construir ventana corta/cercana (título sección + caption/pie + párrafo previo inmediato) | Respeta trazabilidad y no inventa contexto |
+| `IVisionModelAdapter` o extensión de `ILLMEngine` | Interpretación visual estructurada por tipo (tabla/fórmula/gráfico) | Debe respetar exclusión mutua de modelo pesado y presupuestos de payload |
+| `IModelLifecycleManager` (infra/puerto) | Cargar/descargar/estado de modelos por rol | Garantiza no convivencia chat pesado + visión pesada; observabilidad de carga/descarga |
+
+### 10.6 Telemetría esperada (extensión Zero-Log)
+
+Códigos/campos adicionales (sin contenido sensible):
+- `model_role=chat|vision`, `model_switch_ms`, `model_unload_ms`, `resident_heavy_models` (contador/booleano), `visual_kind`, `visual_treatment`, `context_chars_before/after`, `decorative_skipped_count`.
+- Códigos de degradación: `vision_model_unavailable`, `model_switch_failed`, `memory_budget_exceeded`, `visual_context_missing`, `table_structure_unreliable`, `formula_parse_low_confidence`, `decorative_skipped`.
+
+La telemetría sigue prohibiendo consultas, contenido documental, transcripciones, Base64 y rutas absolutas.

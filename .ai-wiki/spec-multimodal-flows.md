@@ -78,3 +78,30 @@ Volver a [[.ai-wiki/00-spec-matrix]] · Ver también [[.ai-wiki/spec-contracts-s
 | Micro-lote de ingesta/upsert | 250 fragmentos |
 
 Degradaciones observadas: router fail-open, rechazo multimodal → texto, visión no soportada → texto, sin evidencia visual → texto, STT no disponible → mensaje de error, fallo por archivo → `failed_files`.
+
+## 8. Acuerdos vigentes de optimización multimodal (2026-12-17)
+
+Acuerdos de diseño ratificados (sin implementación en esta iteración). Contratos esperados en [[.ai-wiki/spec-contracts-schemas]]; presupuesto RAM en [[.ai-wiki/spec-architecture-target]] §2.7.
+
+### 8.1 Optimización del contexto previo de figuras
+
+- **Ventana corta/cercana (vigente como objetivo):** el contexto previo de una figura se limita a `document_title`/título de sección + *caption*/pie cercano + **extracto corto del párrafo previo inmediato** cuando exista. Se elimina el contexto lejano o redundante para reducir *prefill* y latencia.
+- **Trazabilidad obligatoria (no negociable):** todo chunk/evidencia visual conserva `source`, `document_title`, `page`, `file_hash`, `image_sha256` y rutas de derivados (`image_path`/original, `vision_path`, `thumb_path`) según aplique.
+- **Límites vigentes se mantienen:** resolución/arista larga, tamaño máximo por imagen, payload total y máximo de imágenes por turno (`vision_max_images_per_turn`) no se amplían; cualquier exceso produce *fallback*/degradación trazable (`degraded_phase`, `error_code`, `TurnTrace`).
+
+### 8.2 Casos de uso ampliados y tratamiento por tipo visual
+
+| Tipo visual | Tratamiento esperado | Salida/contrato mínimo |
+|---|---|---|
+| **Tabla** | Preservar estructura tabular; no truncar ciegamente filas/columnas. | Markdown tabular con encabezados y filas intactas; si no cabe completo, segmentación por filas/bloques con indicador explícito, nunca ruptura de celda a mitad. |
+| **Fórmula** | Representar notación matemática legible y anclar variables/unidades del contexto cercano. | LaTeX (o bloque matemático equivalente) + lista breve de variables/unidades/contexto cercano cuando exista. |
+| **Gráfico explicativo** | Síntesis estructurada ligada al documento. | Qué mide, ejes/leyendas, tendencia/hallazgo principal, y referencia documental (`document_title`, `page`, `source`). |
+| **Título/pie embebido en imagen (sin texto previo externo)** | Extraer título/pie/etiqueta desde contenido visual cuando no exista texto previo externo. | `image_title`/caption extraído visualmente + anclaje con metadatos de documento/página (`source`, `document_title`, `page`, `file_hash`, `image_sha256`). |
+| **Imagen simple/decorativa** | Excluir de análisis profundo VLM cuando no aporte valor analítico/estructural ni datos relevantes. | Marcar como no analítica (`visual_kind=decorative`/equivalente), no enviar a VLM, no contaminar evidencia de recuperación; registrar decisión trazable. |
+
+### 8.3 Reglas de degradación y no-regresión
+
+- Si el contexto cercano no existe, se conserva trazabilidad mínima y se marca contexto incompleto; no se inventa texto previo.
+- Si una tabla/fórmula/gráfico no puede extraerse con confianza, se degrada con mensaje/código trazable y se mantiene la referencia a la figura original.
+- La exclusión de decorativas es conservadora: ante duda de valor analítico, se clasifica como analizable o se enruta a revisión por baja confianza (sin bloquear ingesta).
+- Toda decisión de exclusión/inclusión visual debe ser auditable por metadatos, no por contenido sensible en logs.

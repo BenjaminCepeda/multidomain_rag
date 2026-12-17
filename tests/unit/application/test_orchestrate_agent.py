@@ -866,3 +866,30 @@ def test_citation_placeholder_is_rendered_with_the_real_source(tmp_path: Path) -
     assert result.response_text == (
         "La inferencia ocurre en el dispositivo [Deploying_TinyML_EdgeAI.pdf, Pág 7]."
     )
+
+
+def test_decorative_visual_chunks_are_excluded_from_evidence(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    settings.extracted_images_dir.mkdir(parents=True)
+    image = settings.extracted_images_dir / "decorative.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    chunk = ManualChunk(
+        chunk_id=ChunkId("visual-decorative"),
+        content="[IMAGEN] logo",
+        page=1,
+        is_visual=True,
+        embedding_text="logo decorativo pagina 1",
+        metadata={
+            "image_path": str(image),
+            "image_title": "Imagen en la pagina 1",
+            "document_title": "Manual",
+            "page_number": 1,
+            "visual_kind": "decorative",
+            "visual_treatment": "skip_decorative",
+        },
+    )
+    use_case = _use_case(settings, [chunk], embedding=KeywordEmbedding(keyword="logo"))
+
+    result = use_case.execute(InboundPayloadDTO(user_input="muestrame el logo"))
+
+    assert result.visual_evidence == ()

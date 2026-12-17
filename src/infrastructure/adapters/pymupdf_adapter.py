@@ -20,6 +20,7 @@ from src.domain.models.document import ManualChunk
 from src.domain.models.ids import ChunkId, DocumentId
 from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.services.file_fingerprint import compute_file_sha256
+from src.domain.services.visual_classifier import classify_visual
 from src.domain.services.visual_embedding import (
     build_visual_embedding_text as _build_visual_embedding_text,
 )
@@ -305,6 +306,18 @@ def _surrounding_context(
     return _normalize(previous_text)[-MAX_SURROUNDING_CHARS:]
 
 
+def _visual_label(visual_kind: str) -> str:
+    labels = {
+        "table": "[TABLA]",
+        "formula": "[FORMULA]",
+        "chart": "[GRAFICO]",
+        "figure": "[FIGURA]",
+        "decorative": "[DECORATIVA]",
+        "unknown": "[IMAGEN]",
+    }
+    return labels.get((visual_kind or "").lower(), "[IMAGEN]")
+
+
 def _build_visual_content(
     document_title: str,
     document_name: str,
@@ -313,9 +326,11 @@ def _build_visual_content(
     theme_summary: str,
     document_context_summary: str,
     surrounding_text_context: str,
+    *,
+    visual_kind: str = "figure",
 ) -> str:
     parts = [
-        f"[IMAGEN] {image_title}",
+        f"{_visual_label(visual_kind)} {image_title}",
         f"Documento: {document_title} ({document_name})",
         f"Pagina: {page_number}",
     ]
@@ -836,6 +851,15 @@ class PyMuPDFAdapter(IDocumentExtractor):
             blocks, image.top, image.bottom, page_text, previous_text
         )
 
+        classification = classify_visual(
+            image_title=image_title,
+            surrounding_text_context=surrounding,
+            page_heading=page_heading,
+            width=image.vision_width or image.original_width,
+            height=image.vision_height or image.original_height,
+            image_bytes=image.vision_bytes or 0,
+        )
+
         theme_summary = _extract_keywords(f"{image_title} {surrounding}")
         if not theme_summary:
             theme_summary = _extract_keywords(document_context_summary) or document_title
@@ -848,6 +872,7 @@ class PyMuPDFAdapter(IDocumentExtractor):
             theme_summary=theme_summary,
             document_context_summary=document_context_summary,
             surrounding_text_context=surrounding,
+            visual_kind=classification.visual_kind.value,
         )
         embedding_text = _build_visual_embedding_text(
             document_title=document_title,
@@ -869,6 +894,10 @@ class PyMuPDFAdapter(IDocumentExtractor):
             "image_title": image_title,
             "theme_summary": theme_summary,
             "surrounding_text_context": surrounding,
+            "visual_kind": classification.visual_kind.value,
+            "visual_treatment": classification.treatment.value,
+            "visual_confidence": classification.confidence,
+            "visual_reason": classification.reason,
             "image_path": image.path,
             "image_paths": image.path,
             "image_sha256": image.image_sha256,

@@ -8,6 +8,7 @@ import re
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -25,6 +26,7 @@ from src.domain.exceptions.core_errors import (
 from src.domain.models.agent import OrchestratorDecision
 from src.domain.models.telemetry import LLMCallMetrics
 from src.domain.ports.llm_engine import ILLMEngine
+from src.infrastructure.adapters.model_lifecycle import ModelLifecycleManager
 from src.infrastructure.config.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -314,7 +316,11 @@ class LocalLLMAdapter(ILLMEngine):
         model_vision: str | None = None,
         timeout: int | None = None,
         allowed_images_dir: str | Path | None = None,
+        lifecycle_manager: ModelLifecycleManager | None = None,
     ) -> None:
+        self._lifecycle = lifecycle_manager or (
+            ModelLifecycleManager(settings) if settings is not None else None
+        )
         if settings is not None:
             endpoint = endpoint or settings.llm_endpoint
             model_chat = model_chat or settings.llm_model_chat
@@ -434,6 +440,13 @@ class LocalLLMAdapter(ILLMEngine):
 
     def health_check(self) -> bool:
         return self.check_health(force=True)
+
+    def _activate(self, role: str, model_name: str) -> AbstractContextManager[None]:
+        lifecycle = getattr(self, "_lifecycle", None)
+        if lifecycle is None:
+            return nullcontext()
+        result: AbstractContextManager[None] = lifecycle.activate(role, model_name)
+        return result
 
     # --- Router --------------------------------------------------------
     def _router_prompt(self) -> str:
@@ -823,11 +836,16 @@ class LocalLLMAdapter(ILLMEngine):
                 self._model_vision if attached else self._model_chat,
             )
 
+            role = "vision" if attached else "chat"
+            model_name = self._model_vision if attached else self._model_chat
             try:
-                if attached:
-                    response = self._post_completion(url, payload, self._generation_timeout)
-                else:
-                    response = self._post_text_completion(url, payload, self._generation_timeout)
+                with self._activate(role, model_name):
+                    if attached:
+                        response = self._post_completion(url, payload, self._generation_timeout)
+                    else:
+                        response = self._post_text_completion(
+                            url, payload, self._generation_timeout
+                        )
             except requests.exceptions.HTTPError as exc:
                 response_obj = exc.response
                 status_code = response_obj.status_code if response_obj is not None else None
@@ -861,7 +879,10 @@ class LocalLLMAdapter(ILLMEngine):
                 )
                 payload_bytes = len(json.dumps(payload).encode("utf-8"))
                 try:
-                    response = self._post_text_completion(url, payload, self._generation_timeout)
+                    with self._activate("chat", self._model_chat):
+                        response = self._post_text_completion(
+                            url, payload, self._generation_timeout
+                        )
                 except requests.exceptions.RequestException as fallback_exc:
                     status = "transport_error"
                     raise LLMInferenceError(
@@ -1000,7 +1021,8 @@ class LocalLLMAdapter(ILLMEngine):
             payload_bytes = len(json.dumps(payload).encode("utf-8"))
             url = f"{self._endpoint}/chat/completions"
             try:
-                response = self._post_completion(url, payload, self._vision_timeout)
+                with self._activate("vision", self._model_vision):
+                    response = self._post_completion(url, payload, self._vision_timeout)
             except requests.exceptions.Timeout as exc:
                 status = "timeout"
                 raise LLMInferenceError("Timeout en vision del LLM local.", exc) from exc

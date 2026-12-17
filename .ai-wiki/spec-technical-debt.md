@@ -6,7 +6,7 @@ Volver a [[.ai-wiki/00-spec-matrix]] · Ver también [[.ai-wiki/spec-legacy-base
 
 | ID | Sev. | Hallazgo | Evidencia | Impacto | Remediación sugerida |
 |---|---|---|---|---|---|
-| D-01 | Alta | Cobertura global 69.35% < umbral 80%; `pytest` rojo aunque 147/147 pruebas pasan | `pyproject.toml` `[tool.pytest.ini_options]`; [[.ai-wiki/spec-testing-quality]] | Compuerta de entrega roja | Pruebas de caracterización; ver plan en [[.ai-wiki/spec-testing-quality]] |
+| D-01 | ~~Alta~~ **Cerrada** | Cobertura global elevada de 69.35% a 83.09% con 30 pruebas nuevas (177/177 verdes) | `pyproject.toml` `[tool.pytest.ini_options]`; [[.ai-wiki/spec-testing-quality]] | Compuerta de entrega roja | Pruebas de caracterización; ver plan en [[.ai-wiki/spec-testing-quality]] |
 | D-02 | Alta | `IVectorRepository.search(..., min_score)` ignora el parámetro | `qdrant_adapter.py:197` (firma) y cuerpo sin filtro por score | Umbral de relevancia ineficaz; ruido en prompts | Aplicar filtro sobre score RRF/vectorial o documentar semántica del parámetro |
 | D-03 | Alta | `exists_by_id()` devuelve siempre `False` | `qdrant_adapter.py:314` | No hay idempotencia real por `ChunkId`; contrato incumplido | Implementar consulta por id determinista; evaluar con D-05 |
 | D-04 | Media | La rama sparse consulta con `SparseTextEmbedding.embed([""])` | `qdrant_adapter.py:228` | Aporta ruido BM25 vacío a la fusión RRF | Embeder la consulta real o desactivar sparse en búsqueda |

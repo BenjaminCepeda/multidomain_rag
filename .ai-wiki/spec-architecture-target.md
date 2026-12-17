@@ -337,6 +337,34 @@ multidomain_rag/
 - **ADR-005**: Strongly-typed settings via pydantic-settings — single configuration source.
 - **ADR-006**: Ingestion policy split at 50 pages — memory safety for large documents.
 
+### 2.7 Acuerdos de diseño multimodal y presupuesto de recursos (2026-12-17)
+
+Acuerdo arquitectónico ratificado para la evolución multimodal. Complementa los ADR anteriores y se detalla operativamente en [[.ai-wiki/spec-multimodal-flows]] y en contratos esperados de [[.ai-wiki/spec-contracts-schemas]].
+
+#### 2.7.1 Arquitectura de dos modelos con fines específicos
+
+| Rol | Responsabilidad | Cuándo se usa |
+|---|---|---|
+| **Modelo de chat/texto** | Enrutamiento, síntesis textual y *fallback* a texto cuando la visión no aplica o degrada | Consultas textuales, respuesta final sin evidencia visual adjunta, recuperación/fallback por `vision_unsupported` o rechazo multimodal |
+| **Modelo de visión/multimodal** | Interpretación de figuras/tablas/fórmulas/gráficos y síntesis con evidencia visual cuando aplique | Análisis de imagen subida/cámara y generación final cuando `attach_images=True` con evidencia visual relevante |
+
+Reglas:
+- Los roles son lógicos y se resuelven por configuración (`llm_model_chat`, `llm_model_vision`) y por compuerta de modalidad (`attach_images` / presencia de imagen). Un mismo modelo físico puede cubrir ambos roles solo si cumple capacidad y presupuesto; la arquitectura objetivo privilegia modelos separados por rol.
+- El *fallback* textual siempre termina en el rol de chat/texto; no se reintenta visión sobre el mismo turno cuando el servidor rechaza multimodalidad o el modelo no la soporta.
+
+#### 2.7.2 Presupuesto de memoria unificada (32 GB RAM, WSL)
+
+- **Exclusión mutua de modelos pesados:** no mantener cargados en simultáneo un modelo de chat grande y un modelo visual pesado al alternar fases. Antes de cargar/activar el rol siguiente se debe descargar/liberar el modelo inactivo (control de ciclo de vida del servidor/endpoint local), evitando *swap* en WSL.
+- **Contención de ingesta:** sostener objetivo de pico `< 512 MB` durante ingesta (ADR-006 / presupuesto existente), con procesamiento por micro-lotes y liberación explícita de recursos al cerrar cada lote (buffers de imagen, páginas rasterizadas, lotes de embeddings, resultados intermedios).
+- **Secuencia segura por fase:** `ingesta/extracción -> liberar recursos de ingesta -> carga rol activo (chat o visión, no ambos) -> inferencia -> liberar/descargar al cambiar de rol o al finalizar lote pesado`.
+- **Límite operativo:** ante presión de memoria, priorizar degradación trazable (`degraded_phase`, `error_code`) sobre mantener ambos modelos residentes.
+
+#### 2.7.3 Criterio de aceptación arquitectónico
+
+- Ningún flujo mantiene chat pesado + visión pesada residentes a la vez.
+- La ingesta masiva no comparte residencia de memoria con un modelo visual pesado.
+- Los *fallbacks* por memoria/visión quedan registrados en telemetría Zero-Log sin exponer contenido sensible.
+
 ---
 
 ## 3. Version Control and Strict GitFlow

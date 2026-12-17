@@ -9,8 +9,8 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 | SAD-02 | [[.ai-wiki/spec-architecture-target]] | Histórica / objetivo | SAD objetivo v1.0.0 | Estado deseado y hoja de ruta de refactoring (secciones 1–7, 10–13 vigentes; 8–9 desactualizadas) |`src/**` (referencia) | Revisión arquitectónica |
 | SAD-03 | [[.ai-wiki/spec-contracts-schemas]] | Ratificada | Contratos y esquemas (Contract-First) | Puertos, VOs, DTOs, errores, esquema Qdrant y contrato LLM | `src/domain/ports/**`, `src/domain/models/**`, `src/application/dtos/**`, `src/infrastructure/adapters/qdrant_adapter.py` | `mypy --strict` |
 | SAD-04 | [[.ai-wiki/spec-multimodal-flows]] | Ratificada | Flujos | Ingesta, recuperación textual, evidencia visual, imagen subida, audio y purga de fuentes | `src/application/use_cases/**`, `src/infrastructure/adapters/**`, `src/presentation/web_app.py` | `pytest` |
-| SAD-05 | [[.ai-wiki/spec-testing-quality]] | Ratificada con brecha | Calidad y pruebas | Inventario de pruebas, umbrales, resultado de compuertas y cobertura | `pyproject.toml`, `justfile`, `tests/**` | `uv run --no-sync python -m pytest` |
-| SAD-06 | [[.ai-wiki/spec-technical-debt]] | Abierta | Deuda técnica | Inventario D-01…D-18 con evidencia y remediación propuesta | `src/**`, `pyproject.toml` | Revisión en cada PR |
+| SAD-05 | [[.ai-wiki/spec-testing-quality]] | Ratificada (>=80%) | Calidad y pruebas | Inventario de pruebas, umbrales, resultado de compuertas y cobertura | `pyproject.toml`, `justfile`, `tests/**` | `uv run --no-sync python -m pytest` |
+| SAD-06 | [[.ai-wiki/spec-technical-debt]] | Abierta (D-01 cerrada) | Deuda técnica | Inventario D-01…D-18 con evidencia y remediación propuesta | `src/**`, `pyproject.toml` | Revisión en cada PR |
 | SAD-07 | [[.ai-wiki/spec-local-environment]] | Ratificada | Entorno / estación local | Python 3.13, `uv`, LM Studio, Qdrant local, caché HF, ffmpeg y presupuestos de recursos | `.env`, `pyproject.toml`, `data/**`, `.qdrant_data/**` | Ejecución local |
 | SAD-08 | [[.ai-wiki/spec-adr-observed]] | Ratificada | Decisiones observadas | ADR/OBS derivados del código en ejecución y divergencias vs. SAD objetivo | `src/**` | Revisión arquitectónica |
 
@@ -27,9 +27,9 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 | Lint | `uv run --no-sync ruff check .` | ✅ `All checks passed!` |
 | Formato | `uv run --no-sync ruff format --check .` | ✅ `67 files already formatted` |
 | Tipado | `uv run --no-sync python -m mypy` | ✅ `Success: no issues found in 46 source files` |
-| Pruebas + cobertura | `uv run --no-sync python -m pytest` | ⚠️ **147/147 pruebas pasan**, pero cobertura `69.35% < 80%` → `fail-under` (deuda preexistente D-01) |
+| Pruebas + cobertura | `uv run --no-sync python -m pytest` | ✅ **177/177 pruebas pasan**, cobertura `83.09% >= 80%` (D-01 cerrada en `feat/test-coverage-80`) |
 
-Decisión del Arquitecto (2026-12-17): en esta rama de línea base **se documenta la brecha**; no se añaden pruebas, no se cambia el umbral y no se modifica lógica. Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
+Decisión del Arquitecto (2026-12-17, rama anterior): se documentó la brecha D-01. Cierre (2026-12-17, `feat/test-coverage-80`): cobertura elevada a 83.09% con 30 pruebas nuevas; D-01 cerrada. Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
 
 ## 3. Regla de cambio
 

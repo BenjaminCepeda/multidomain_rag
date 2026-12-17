@@ -108,8 +108,8 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Ítem | Estado |
 |---|---|
 | Compuertas `ruff`, `ruff format`, `mypy --strict` | ✅ En verde |
-| Pruebas | ✅ 147/147 casos pasan (14 archivos unitarios) |
-| Cobertura | ⚠️ **69.35%** frente a umbral **80%** → `pytest` termina en error por `--cov-fail-under`. Deuda preexistente D-01. |
+| Pruebas | ✅ 177/177 casos pasan (21 archivos unitarios) |
+| Cobertura | ✅ **83.09%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
 | Pruebas de integración | ❌ No existen |
 | CI | ❌ No hay workflows `.github/`; las compuertas se ejecutan localmente |
 | Políticas de ingesta / checkpointing | ❌ Declaradas en la SAD objetivo y en `Settings`, pero no implementadas |

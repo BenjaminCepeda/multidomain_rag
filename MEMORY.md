@@ -8,13 +8,13 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `docs/legacy-architecture-baseline` (creada desde `develop`) |
-| Propósito de la rama | Levantamiento técnico y línea base SAD/Wiki; sin cambios de comportamiento |
+| Rama de trabajo | `feat/test-coverage-80` (creada desde `develop`) |
+| Propósito de la rama | Cierre de D-01: elevar cobertura de 69.35% a >=80% con pruebas aisladas |
 | Base de código | `develop` @ `36fc5cc` (merge PR #44, gobernanza base) |
 | Wiki | 9 nodos en `.ai-wiki/`; 50 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
 | Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado |
-| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ⚠️ roja por cobertura |
-| Pruebas | 147/147 pasan; cobertura 69.35% < 80% |
+| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ✅ (83.09%) |
+| Pruebas | 177/177 pasan; cobertura 83.09% >= 80% |
 | PR | Pendiente: rama pusheada, PR lo crea y fusiona el Arquitecto |
 
 ---
@@ -34,6 +34,8 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 | 2026-12-17 | Actualización de `README.md` y creación de `MEMORY.md` | Documentación para humanos y memoria alineadas |
 
 ---
+
+| 2026-12-17 | Cierre D-01 en `feat/test-coverage-80`: 30 pruebas nuevas en 7 archivos (composición, presenter, STT, device factory, embedding, Qdrant, web app) | 177/177 pruebas, cobertura 83.09%, compuertas verdes |
 
 ## 3. Hallazgos del levantamiento
 
@@ -71,7 +73,7 @@ Registro completo: [[.ai-wiki/spec-adr-observed]].
 
 | Orden | Pendiente | Referencia |
 |---|---|---|
-| 1 | Cerrar D-01: pruebas de caracterización e integración hasta ≥80% (rama propia, TDD) | [[.ai-wiki/spec-testing-quality]] |
+| 1 | **Cerrado D-01** (83.09%); sigue pendiente D-10 (integración/E2E) | [[.ai-wiki/spec-testing-quality]] |
 | 2 | Corregir D-02/D-03/D-04 en `QdrantAdapter` (min_score, exists_by_id, sparse query) | [[.ai-wiki/spec-technical-debt]] |
 | 3 | Implementar o retirar el selector de políticas de ingesta (D-05/D-06) | [[.ai-wiki/spec-legacy-baseline]] |
 | 4 | Extraer `SearchManualsUseCase` / `SynthesizeResponseUseCase` y `IChunker` (D-12) | [[.ai-wiki/spec-architecture-target]] |

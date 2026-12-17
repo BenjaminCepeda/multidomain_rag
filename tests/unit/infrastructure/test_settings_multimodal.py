@@ -6,8 +6,8 @@ from src.infrastructure.config.settings import Settings
 def test_multimodal_model_role_defaults_preserve_single_endpoint() -> None:
     settings = Settings(_env_file=None)
 
-    assert settings.llm_model_chat
-    assert settings.llm_model_vision
+    assert settings.llm_model_chat == "qwen3-14b"
+    assert settings.llm_model_vision == "qwen2.5-vl-7b-instruct"
     assert settings.llm_heavy_model_mutual_exclusion is True
     assert settings.llm_model_unload_on_role_switch is True
     assert settings.ingest_peak_memory_budget_mb == 512

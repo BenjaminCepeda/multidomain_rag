@@ -23,7 +23,7 @@ class Settings(BaseSettings):
     # --- LLM (LM Studio) ---
     llm_endpoint: str = Field(default="http://127.0.0.1:1234/v1")
     llm_model_chat: str = Field(default="qwen3-14b")
-    llm_model_vision: str = Field(default="qwen3-14b")
+    llm_model_vision: str = Field(default="qwen2.5-vl-7b-instruct")
     # Kept for backwards compatibility; generation has its own budget below.
     llm_timeout_seconds: int = Field(default=180, ge=1)
     llm_context_max_chars_per_chunk: int = Field(default=900, ge=100, le=8000)

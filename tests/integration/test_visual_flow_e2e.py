@@ -180,3 +180,71 @@ def test_visual_flow_ingest_then_orchestrate_returns_evidence(tmp_path: Path) ->
     assert visual_chunks
     assert "visual_kind" in visual_chunks[0].metadata
     assert "visual_representation_type" in visual_chunks[0].metadata
+
+
+class FakeLLMWithVision(FakeLLM):
+    def __init__(self) -> None:
+        self.vision_calls: list[tuple[str, str | None]] = []
+
+    def analyze_image(self, image_path: str, question: str | None = None) -> str:
+        self.vision_calls.append((image_path, question))
+        return "| Parametro | Valor |\n| --- | --- |\n| Voltaje | 5V |\n| Corriente | 1A |"
+
+
+def _make_table_pdf(path: Path) -> None:
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Tabla 1: Parametros electricos", fontsize=14)
+    page.insert_text((72, 100), "Valores nominales del sistema.", fontsize=10)
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), False)
+    pixmap.set_rect(pixmap.irect, (10, 20, 30))
+    page.insert_image(fitz.Rect(72, 130, 240, 260), pixmap=pixmap)
+    doc.save(str(path))
+    doc.close()
+
+
+def test_visual_flow_vlm_enriches_degraded_table(tmp_path: Path) -> None:
+    pdf_path = tmp_path / "tabla.pdf"
+    _make_table_pdf(pdf_path)
+
+    settings = Settings(
+        _env_file=None,
+        data_files_path=str(tmp_path / "data"),
+        raw_files_path="raw",
+        extracted_images_path="extracted_images",
+        ingest_max_workers=1,
+    )
+    embedding = KeywordEmbedding("parametros")
+    repo = InMemoryVectorRepository()
+    llm = FakeLLMWithVision()
+    extractor = PyMuPDFAdapter(settings)
+
+    ingest = IngestManualUseCase(
+        extractor=extractor,
+        repository=repo,
+        embedding=embedding,
+        settings=settings,
+        llm_engine=llm,
+    )
+    report = ingest.execute(IngestionRequestDTO(file_paths=(pdf_path,)))
+
+    assert report.documents_processed == 1
+    visual_chunks = [c for c in repo.chunks if c.is_visual]
+    assert visual_chunks
+    visual = visual_chunks[0]
+    assert visual.metadata["visual_kind"] == "table"
+    assert visual.metadata["visual_representation_source"] == "vlm"
+    assert visual.metadata["visual_degraded"] is False
+    assert "| Voltaje | 5V |" in str(visual.metadata.get("table_markdown", ""))
+    assert llm.vision_calls
+
+    orchestrator = OrchestrateAgentUseCase(
+        llm_engine=llm,
+        vector_repo=repo,
+        embedding=embedding,
+        settings=settings,
+    )
+    result = orchestrator.execute(InboundPayloadDTO(user_input="muestrame parametros electricos"))
+
+    assert result.used_tool == "analizar_imagen"
+    assert result.is_degraded is False

@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-legacy-baseline]] · [[spec-local-environment]]
 # src/presentation/ui_state_presenter.py
 """Presentation helper that aggregates service health into a view-friendly string."""
 

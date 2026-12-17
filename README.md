@@ -1,30 +1,139 @@
-# Motor RAG Multidominio (multidomain_rag)
+# Motor RAG Multidominio (`multidomain_rag`)
 
-Motor de Generación Aumentada por Recuperación (RAG) de alto rendimiento y agnóstico al dominio, diseñado para ingestar, indexar y razonar sobre corpora documentales heterogéneos bajo principios estrictos de **Clean Architecture (Hexagonal)**.
+Motor de Generación Aumentada por Recuperación (RAG) **local-first** y agnóstico al dominio: ingesta documentos técnicos PDF, indexa texto y figuras en Qdrant y responde preguntas con un LLM local, con citas trazables, evidencia visual y telemetría sin contenido sensible.
 
----
-
-## 🏗️ Principios Arquitectónicos
-
-- **Clean Architecture Estricta:** Desacoplamiento absoluto entre capas:
-  - `domain/`: Lógica de negocio pura, objetos de valor inmutables y puertos (interfaces). Sin frameworks ni dependencias externas.
-  - `application/`: Casos de uso y DTOs que orquestan los flujos de la aplicación.
-  - `infrastructure/`: Adaptadores concretos (Qdrant para vectores, PyMuPDF para extracción, LLM local) y Composition Root.
-  - `presentation/`: Interfaz de usuario basada en Gradio.
-- **Patrones de Diseño Obligatorios:** Patrón Repositorio, Patrón Estrategia (para políticas de ingesta) y Composition Root para inyección de dependencias.
-- **Persistencia Local First:** Embeddings y metadatos almacenados localmente mediante Qdrant.
+> Línea base documental: rama `docs/legacy-architecture-baseline`. Esta iteración **no cambia comportamiento**: solo levanta la arquitectura real, los contratos, los flujos, las pruebas y la deuda técnica en `.ai-wiki/`.
 
 ---
 
-## 📁 Estructura del Repositorio
+## 1. Propósito y capacidades actuales
+
+- **Ingesta** de PDFs con deduplicación por SHA-256, extracción de párrafos y figuras, derivados visuales y micro-lotes de 250 fragmentos.
+- **Indexación híbrida** en Qdrant: vector denso `BAAI/bge-m3` (1024 dims, coseno) + sparse BM25 (`Qdrant/bm25`), fusionados por RRF, con ids de punto deterministas.
+- **Recuperación y orquestación** con tres herramientas (`buscar_manual`, `analizar_imagen`, `responder_directo`), enrutador LLM con fail-open y circuit breaker, y detector determinista de intención visual.
+- **Respuestas con citas** reparadas cuando el modelo local copia etiquetas genéricas o trunca el corchete final.
+- **Evidencia visual** re-puntuada por similitud coseno, con miniatura para el chat y original bajo demanda.
+- **Voz** parcial: transcripción local con Faster-Whisper que rellena el cuadro de texto (sin TTS y sin envío de audio al orquestador).
+- **Gestión de fuentes**: listado, borrado y purga en cascada de vectores y artefactos físicos.
+- **UI Gradio** en `127.0.0.1:7860` con pestañas *Estado*, *Ingesta* y *Operación*.
+
+---
+
+## 2. Arquitectura general (Hexagonal / Ports & Adapters)
 
 ```text
-├── src/
-│   ├── domain/           # Modelos de dominio puros, objetos de valor y puertos
-│   ├── application/      # Casos de uso y DTOs
-│   ├── infrastructure/   # Adaptadores (Qdrant, LLM, PyMuPDF) y Composition Root
-│   └── presentation/     # Adaptador de UI con Gradio
-├── tests/                # Suites de pruebas unitarias y de integración
-├── multidomain_rag.spec.md                # Documento de Arquitectura de Software
-├── AGENTS.md             # Instrucciones de gobernanza para agentes
-└── justfile              # Orquestador central de tareas y gate de calidad
+main.py ──> CompositionRoot.build() ──> ApplicationContext ──> Gradio (presentation)
+                                                                  │
+                                                                  ▼
+                                     application/use_cases + application/dtos
+                                                                  │
+                                                                  ▼
+                                     domain/ (models, ports, services, exceptions)
+                                                                  ▲
+                                                                  │ implementa
+                      infrastructure/ (adapters, config, composition, hardware)
+```
+
+| Capa | Responsabilidad | Directorio |
+|---|---|---|
+| Dominio | Objetos de valor inmutables, puertos (ABC), servicios deterministas y errores tipados. Sin frameworks. | `src/domain/` |
+| Aplicación | Casos de uso `IngestManual`, `OrchestrateAgent` y `ManageSources`; DTOs de entrada/salida. | `src/application/` |
+| Infraestructura | Adaptadores Qdrant, PyMuPDF, sentence-transformers, LM Studio HTTP y Faster-Whisper; `Settings` y `CompositionRoot`. | `src/infrastructure/` |
+| Presentación | UI Gradio, presentador de estado y estilos. Delgada, sin lógica de negocio. | `src/presentation/` |
+
+El único punto de construcción del grafo de objetos es `src/infrastructure/composition/root.py`; `main.py` inicia la aplicación desde ahí. Los puertos y esquemas están registrados en `.ai-wiki/spec-contracts-schemas.md`.
+
+---
+
+## 3. Entorno y estación local
+
+| Requisito | Detalle |
+|---|---|
+| Python | 3.13.x (`>=3.13,<3.14`) |
+| Gestor de dependencias | `uv` + `uv.lock` (índice CPU explícito para PyTorch). Sin `pip` global. |
+| LM Studio | Servidor OpenAI-compatible en `/v1` (por defecto `http://127.0.0.1:1234/v1`) con modelo chat/visión `qwen3-14b`. Alternativa documentada: Ollama. |
+| Qdrant | URL configurable; si el remoto falla, usa automáticamente `.qdrant_data` en modo local. |
+| Modelos | `BAAI/bge-m3` en `.cache/models` (caché local observada de varios GB); Faster-Whisper `base` en CPU/`int8`. |
+| Audio | `pydub` invoca el binario `ffmpeg` del sistema para normalizar a 16 kHz mono. |
+| Hardware | `DeviceFactory` prefiere DirectML/OpenVINO/CUDA/ROCM/Azure y cae a CPU. Concurrencia al LLM = 1 para no saturar la estación. |
+| Configuración | `.env` local (git-ignorado) cargado por `pydantic-settings` en `src/infrastructure/config/settings.py`. No hay `.env.example` aún. |
+
+**Presupuestos vigentes:** 3 imágenes por turno (≤1.5 MB c/u, ≤4 MB de payload), 1600 px de arista larga, 900 chars por fragmento en el prompt, 24 candidatos visuales con similitud ≥0.55, 1 petición LLM concurrente con cola de 30 s.
+
+**Plataforma:** desarrollado y verificado en Linux/WSL; el código contempla rutas Windows en varias utilidades.
+
+---
+
+## 4. Flujos de trabajo principales
+
+### 4.1 Arrancar la aplicación
+
+```bash
+uv sync --frozen --all-extras
+uv run --no-sync python main.py
+```
+
+La UI queda en `http://127.0.0.1:7860`. La pestaña *Estado* muestra disponibilidad de LM Studio, Qdrant y el modelo de embeddings.
+
+### 4.2 Ingestar documentos
+
+1. Pestaña **Ingesta** → seleccionar uno o más PDF.
+2. Política: `auto` (por defecto), `normal` o `extended`. **Estado actual:** el selector existe en la UI pero el caso de uso aún no aplica políticas por número de páginas (deuda D-05).
+3. *Ingestar documentos* ejecuta la ingesta en un hilo de fondo y muestra progreso, duplicados omitidos, fragmentos indexados y archivos fallidos.
+4. *Refrescar fuentes* lista las fuentes indexadas; *Eliminar fuente* / *Eliminar todas* purgan vectores y artefactos físicos.
+
+### 4.3 Consultar
+
+- **Texto:** escribir la pregunta en *Operación* → *Send*. Se muestran la herramienta usada, tiempos por fase, degradación y citas.
+- **Figuras de los manuales:** preguntar por un diagrama, esquema o arquitectura; el detector de intención visual fuerza el análisis de la evidencia indexada y muestra miniaturas en el chat.
+- **Imagen propia:** botón `+` → *Subir Archivo* o *Abrir Camara*, luego *Send*.
+- **Audio:** botón *Mic* → grabar; la transcripción aparece en el cuadro de texto y se envía como consulta textual.
+- **Evidencia original:** el acordeón *Evidencia original (bajo demanda)* permite ver/previewar las imágenes completas.
+
+### 4.4 Verificar calidad
+
+```bash
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync python -m mypy
+uv run --no-sync python -m pytest
+```
+
+También disponible `just gate` (lint + tipado) y `just test`.
+
+---
+
+## 5. Estado actual del proyecto (línea base)
+
+| Ítem | Estado |
+|---|---|
+| Compuertas `ruff`, `ruff format`, `mypy --strict` | ✅ En verde |
+| Pruebas | ✅ 147/147 casos pasan (14 archivos unitarios) |
+| Cobertura | ⚠️ **69.35%** frente a umbral **80%** → `pytest` termina en error por `--cov-fail-under`. Deuda preexistente D-01. |
+| Pruebas de integración | ❌ No existen |
+| CI | ❌ No hay workflows `.github/`; las compuertas se ejecutan localmente |
+| Políticas de ingesta / checkpointing | ❌ Declaradas en la SAD objetivo y en `Settings`, pero no implementadas |
+| TTS / audio al orquestador | ❌ No implementado |
+| Wiki / grafo `maas` | ✅ 9 nodos sincronizados; 0 enlaces colgantes y 0 nodos aislados (los ciclos son consecuencia de los wikilinks bidireccionales) |
+
+La decisión registrada para esta rama fue **documentar la brecha de cobertura sin tocar código, pruebas ni umbrales**.
+
+---
+
+## 6. Documentación y gobernanza
+
+- `.ai-wiki/00-spec-matrix.md`: matriz SAD de todos los nodos y su trazabilidad con el código.
+- `.ai-wiki/spec-legacy-baseline.md`: arquitectura y capacidades reales (fuente de verdad del estado actual).
+- `.ai-wiki/spec-architecture-target.md`: SAD objetivo v1.0.0 (histórica; sus secciones 8–9 están desactualizadas).
+- `.ai-wiki/spec-contracts-schemas.md`, `spec-multimodal-flows.md`, `spec-testing-quality.md`, `spec-technical-debt.md`, `spec-local-environment.md`, `spec-adr-observed.md`.
+- `AGENTS.md`: gobernanza operativa (SAD, TDD, Gitflow estricto, `uv`, `maas`).
+- `MEMORY.md`: memoria transaccional con hallazgos, decisiones y pendientes.
+
+Sincronizar la memoria após editar la wiki:
+
+```bash
+maas --db-path ~/.local/share/maas/maas.db --tenant multidomian_rag sync .ai-wiki
+maas --db-path ~/.local/share/maas/maas.db --tenant multidomian_rag check
+```
+
+**Gitflow:** trabajar siempre en ramas creadas desde `develop` (`docs/`, `feat/`, `fix/`, `chore/`), con Conventional Commits; el Arquitecto crea y fusiona el PR.

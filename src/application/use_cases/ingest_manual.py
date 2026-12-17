@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
 # src/application/use_cases/ingest_manual.py
 import logging
 import os

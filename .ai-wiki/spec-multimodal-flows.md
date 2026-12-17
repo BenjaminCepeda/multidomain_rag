@@ -1,0 +1,80 @@
+# SAD-04 · Flujos vigentes de ingesta, recuperación y multimodalidad
+
+Descripción ejecutable de lo que ocurre hoy. No propone cambios; las desviaciones frente al objetivo están en [[.ai-wiki/spec-legacy-baseline]] y [[.ai-wiki/spec-technical-debt]].
+
+Volver a [[.ai-wiki/00-spec-matrix]] · Ver también [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-legacy-baseline]], [[.ai-wiki/spec-technical-debt]].
+
+## 1. Flujo de ingesta (`IngestManualUseCase.execute`)
+
+1. Validar rutas: descartar vacías, inexistentes y no-archivo; registrar `INGEST_SKIP`.
+2. Calcular `compute_file_sha256` en bloques de 1 MB (`domain/services/file_fingerprint.py`).
+3. Deduplicar: duplicados dentro del lote y contra `IVectorRepository.exists_by_file_hash`; contar `skipped_duplicates`.
+4. Extraer en paralelo con `ThreadPoolExecutor(max_workers=min(settings.ingest_max_workers, n))`; cada archivo se aísla y sus fallos se registran como `INGEST_ERROR`.
+5. `PyMuPDFAdapter.extract_chunks`:
+   - Perfil del documento: título (metadata o *stem* humanizado) y resumen macro de las primeras 3 páginas (≤600 chars).
+   - Por página: bloques de texto; párrafos con más de 50 chars → chunk textual con `ChunkId.build(doc, root, page, idx)` y metadatos `source`, `document_name`, `document_title`, `file_hash`, `page`.
+   - Imágenes embebidas: caption por cercanía vertical a bloques de texto, tema por palabras clave, contexto circundante; derivados **original**, **visión** (arista larga ≤1600 px, JPEG 80 o PNG cuando aplica) y **miniatura** (≤512 px), con hashes SHA-256.
+   - Chunk visual: `content` rico + `embedding_text` canónico ≤400 chars construido por `build_visual_embedding_text`, `is_visual=True`, `section="visual"`.
+6. Embeddings en micro-lotes de 250 vía `IEmbeddingService.embed_chunks` (usa `embedding_input`).
+7. `QdrantAdapter.upsert` en micro-lotes de 250, con sparse BM25 opcional, payload completo e id determinista.
+8. `IngestionResultDTO` con documentos procesados, chunks indexados, duplicados, fallidos y duración; `progress_callback` informa al hilo de UI.
+
+**No implementado:** selección de política por número de páginas, checkpointing, reintentos y `force_reindex` (D-05/D-06).
+
+## 2. Flujo de consulta textual (`buscar_manual`)
+
+1. `detect_visual_intent(user_input)` produce señales deterministas y una decisión; si es visual y el router eligió otra herramienta, se fuerza `analizar_imagen`.
+2. Router LLM (`get_orchestrator_decision`) con fail-open: ante error de dominio se elige `buscar_manual` y se registra la causa raíz (`router_timeout`, `router_unavailable`, `router_circuit_open`, ...) consumo de `LLMCallMetrics`.
+3. `IEmbeddingService.embed_text(consulta)`.
+4. `IVectorRepository.search` con `limit=vision_evidence_candidate_limit` (24) y `min_score=0.20`; mezcla dense+sparse por RRF, se toman los 3 primeros fragmentos (`VISUAL_INTENT_PAGE_CHUNKS`).
+5. Si hay intención visual, se recolecta evidencia visual; si no, se aplica política *text-only* y no se adjuntan figuras.
+6. `_build_prompt_context` recorta cada fragmento a `llm_context_max_chars_per_chunk` (900) en frontera natural y añade cabecera `FUENTE`, `PAGINA`, `DOCUMENTO`, `IMAGEN`, `IMAGE_PATHS`.
+7. `ILLMEngine.generate_response(..., attach_images=False)` para búsqueda manual: el adaptador elimina cabeceras de imagen y usa el modelo *chat*, sin leer ni codificar activos.
+8. `CitationRenderer` repara marcadores genéricos y citas truncadas usando el nombre de archivo de los fragmentos recuperados.
+9. `OutboundResponseDTO` con texto, herramienta usada, degradación, tiempos y evidencia visual.
+
+## 3. Flujo visual (intención visual sin imagen subida)
+
+1. Igual enrutamiento y forzado de herramienta; embedding de la consulta y búsqueda de 24 candidatos.
+2. `_collect_visual_evidence`: prioriza chunks `is_visual`; solo usa chunks de texto como *fallback* si no hay ningún chunk visual. Re-vectoriza cada chunk con `_chunk_embedding_input` (usa `embedding_text` o reconstruye la receta canónica para chunks legacy) y calcula similitud coseno.
+3. Filtra por `vision_evidence_min_similarity` (0.55), resuelve rutas dentro de `extracted_images_dir`, deduplica por ruta y `image_sha256`, limita a `vision_max_images_per_turn` (3). Devuelve `VisualEvidenceDTO` con original, miniatura y derivado de visión.
+4. `analyze_image(analysis_path, question)` envía el derivado más pequeño como data-URI base64; si el modelo no soporta visión → `UnsupportedVisionModelError`, degradación `vision_unsupported` y *fallback* a búsqueda textual cuando hay consulta.
+5. Si no hay evidencia relevante, se degrada explícitamente a `buscar_manual` para no mostrar figuras unrelated.
+6. La generación final puede adjuntar imágenes (`attach_images=True`) con el modelo de visión y el presupuesto de payload; si el servidor rechaza multimodal (400/422) se reintenta en modo texto.
+
+## 4. Flujo con imagen subida o cámara
+
+1. UI (`btn_upload` / `cam_input`) fija `staged_image` y muestra preview; `btn_send` construye `InboundPayloadDTO(user_input, image_path)`.
+2. El orquestador clasifica la intención y, con imagen adjunta, intenta `analyze_image` directamente sobre la imagen del usuario.
+3. Si falla por visión no soportada y hay texto, cae a recuperación textual con citas; si no hay texto, se mantiene la respuesta degradada.
+4. La UI añade al historial el texto y una burbuja por cada evidencia con `alt_text = caption`, y actualiza la galería de originales.
+
+## 5. Flujo de audio
+
+1. El botón *Mic* activa un control Gradio oculto mediante JS; el archivo resultante pasa por `transcribe_audio`.
+2. `pydub.AudioSegment.from_file` normaliza a 16 kHz mono y exporta WAV; si falla, se intenta transcribir el original.
+3. `STTAdapter.transcribe` usa Faster-Whisper (`base`, `cpu`, `int8`, language `es`, beam 5, sin condicionamiento previo); descarta transcripciones <3 chars y lanza `HardwareDegradationError` en fallo.
+4. El texto se escribe en el cuadro de entrada: **el audio no se envía como modalidad al orquestador**. `speak`/TTS no implementado.
+
+## 6. Gestión de fuentes y purga
+
+`ManageSourcesUseCase.list_sources` → `IVectorRepository.list_sources` (scroll paginado). `delete_source` elimina vectores por `source` y luego intenta borrar el archivo físico si está dentro de `data_root` (guardia de *path traversal*). `clear_all` borra la colección, la recrea vacía, elimina originales y purga `extracted_images_dir` con aislamiento por entrada.
+
+## 7. Presupuestos y resiliencia
+
+| Recurso | Límite vigente |
+|---|---|
+| Imágenes por turno | `vision_max_images_per_turn=3` (rango 1–8) |
+| Arista larga / miniatura | 1600 px / 512 px |
+| Tamaño de imagen / payload total | 1.5 MB / 4 MB |
+| Calidad JPEG / divisor de tokens | 80 / 28 |
+| Contexto por fragmento | 900 chars |
+| Candidatos visuales / similitud mínima | 24 / 0.55 |
+| Concurrencia LLM / espera de cola | 1 / 30 s |
+| Timeouts router (connect/read) | 1.5 s / 10 s |
+| Timeouts generación (connect/read) | 3 s / 120 s |
+| Timeouts visión (connect/read) | 3 s / 45 s |
+| Circuit breaker router | 3 fallos → 60 s abierto |
+| Micro-lote de ingesta/upsert | 250 fragmentos |
+
+Degradaciones observadas: router fail-open, rechazo multimodal → texto, visión no soportada → texto, sin evidencia visual → texto, STT no disponible → mensaje de error, fallo por archivo → `failed_files`.

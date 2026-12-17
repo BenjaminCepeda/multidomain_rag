@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
 # src/infrastructure/adapters/embedding_adapter.py
 import logging
 import os

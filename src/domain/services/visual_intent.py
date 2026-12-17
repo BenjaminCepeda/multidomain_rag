@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]]
 """Deterministic, multilingual visual-intent detection.
 
 The detector is intentionally independent from any infrastructure concern: it

@@ -1,0 +1,66 @@
+# SAD-07 · Entorno y estación local
+
+Volver a [[.ai-wiki/00-spec-matrix]] · Ver también [[.ai-wiki/spec-legacy-baseline]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-testing-quality]], [[.ai-wiki/spec-technical-debt]].
+
+## 1. Toolchain
+
+| Elemento | Valor observado |
+|---|---|
+| Sistema | Linux (WSL en la estación del Arquitecto; el código contempla rutas Windows en `PurePosixPath`/`os.path`) |
+| Python | 3.13.16 (`requires-python >=3.13,<3.14`) |
+| Gestor | `uv` exclusivo; `uv.lock` versionado; siguiente índice explícito `pytorch-cpu` para `torch==2.6.0` |
+| Entorno | `.venv/` ignorado; compuertas ejecutadas con `uv run --no-sync` |
+| Calidad | `ruff>=0.6`, `mypy>=1.11` estricto, `pytest>=8` + `pytest-cov>=5` (resuelto 9.1.1 / 7.1.0) |
+| Orquestador | `justfile` (`sync`, `gate`, `lint`, `typecheck`, `test`) |
+
+Dependencias principales: `gradio==5.29.0`, `requests==2.32.3`, `audioop-lts==0.2.1`, `pydantic>=2.9`, `pydantic-settings>=2.6`, `sentence-transformers>=3.3`, `torch==2.6.0` CPU, `pymupdf==1.25.1`, `qdrant-client==1.12.0`, `pillow>=11,<12`, `faster-whisper>=1.0`, `pydub==0.25.1`.
+
+## 2. Servicios locales
+
+| Servicio | Configuración por defecto | Observación |
+|---|---|---|
+| LM Studio | `LLM_ENDPOINT` en `.env` (OpenAI-compatible, `/v1`); modelos `LLM_MODEL_CHAT` / `LLM_MODEL_VISION` (`qwen3-14b` por defecto en código) | El proveedor alternativo documentado en `.env` es Ollama, con endpoints/modelos comentados |
+| Qdrant | `QDRANT_URL` en `.env`; fallback automático a `QDRANT_DEFAULT_LOCAL_PATH=./.qdrant_data` si falla el remoto | Colección `technical_docs`; `qdrant_timeout_seconds=2.0` |
+| Embeddings | `BAAI/bge-m3`, 1024 dims, `HF_MODEL_CACHE=./.cache/models` | Caché local observada de ~4.3 GB: no cargar modelos duplicados |
+| STT | Faster-Whisper `base`, `device=cpu`, `compute_type=int8` | Requiere PyAV; `pydub` invoca `ffmpeg` del sistema |
+| UI | Gradio `127.0.0.1:7860`, `share=False`, `allowed_paths=[data_root]` | Sin exposición pública |
+
+## 3. Variables de entorno (solo nombres; valores redactados)
+
+`LLM_ENDPOINT`, `LLM_MODEL_CHAT`, `LLM_MODEL_VISION`, `LLM_TIMEOUT_SECONDS`, `DATA_FILES_PATH`, `EXTRACTED_IMAGES_PATH`, `PROCESSED_FILES_PATH`, `RAW_FILES_PATH`, `QDRANT_URL`, `QDRANT_DEFAULT_LOCAL_PATH`, `QDRANT_COLLECTION_NAME`, `EMBEDDING_MODEL_NAME`, `EMBEDDING_VECTOR_DIM`, `HF_MODEL_CACHE`, `INGEST_MAX_WORKERS`. El archivo `.env` está git-ignorado; no existe `.env.example` (D-13).
+
+Excepciones a la centralización, documentadas en D-07: `ORT_INTRA_THREADS`, `ORT_INTER_THREADS` y `HF_MODEL_CACHE` leídos con `os.getenv` fuera de `Settings`.
+
+## 4. Rutas de datos
+
+| Ruta | Uso |
+|---|---|
+| `data/raw/` | Documentos originales (configurable vía `RAW_FILES_PATH`) |
+| `data/extracted_images/` | Originales, derivados de visión y miniaturas |
+| `data/processed_files/` | Espacio reservado por configuración |
+| `.qdrant_data/` | Colección local de Qdrant (git-ignorada) |
+| `.cache/models/` | Caché de Hugging Face / sentence-transformers |
+| `src/presentation/assets/style.css` | Estilos de la UI |
+
+`data/`, `.qdrant_data/`, `.cache/`, `.env` y `.coverage` están git-ignorados. No hay corpus semilla versionado (D-17).
+
+## 5. Hardware y presupuestos locales
+
+`DeviceFactory` consulta proveedores disponibles de `onnxruntime` en orden DirectML → OpenVINO → CUDA → ROCm → Azure → CPU y siempre termina en `CPUExecutionProvider`. Para sentence-transformers se usa `cpu` salvo CUDA explícito; el adaptador LLM solo registra el proveedor porque la inferencia ocurre por HTTP en LM Studio. La concurrencia al LLM está limitada a 1 solicitud con semáforo y cola de 30 s para no saturar la estación.
+
+Presupuestos completos en [[.ai-wiki/spec-multimodal-flows]] §7. Regla operativa: no cargar simultáneamente modelos duplicados ni ejecutar compuertas pesadas en paralelo.
+
+## 6. Comandos de verificación local
+
+```bash
+uv sync --frozen --all-extras
+uv run --no-sync ruff check .
+uv run --no-sync ruff format --check .
+uv run --no-sync python -m mypy
+uv run --no-sync python -m pytest
+uv run --no-sync python main.py
+maas --db-path ~/.local/share/maas/maas.db --tenant multidomian_rag sync .ai-wiki
+maas --db-path ~/.local/share/maas/maas.db --tenant multidomian_rag check
+```
+
+`uv run --no-sync python main.py` requiere LM Studio (o endpoint compatible) y la colección Qdrant accesible; si el remoto falla se usa `.qdrant_data`.

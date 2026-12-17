@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-multimodal-flows]]
 """Stable fingerprints for physical source documents."""
 
 from __future__ import annotations

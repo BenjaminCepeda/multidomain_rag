@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-legacy-baseline]] · [[spec-local-environment]]
 # src/infrastructure/composition/root.py
 from dataclasses import dataclass
 

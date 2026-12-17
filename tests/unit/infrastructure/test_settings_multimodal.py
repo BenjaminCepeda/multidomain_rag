@@ -1,0 +1,30 @@
+"""Unit tests for multimodal/resource-budget settings (SAD-02 §2.7, SAD-03 §10.1)."""
+
+from src.infrastructure.config.settings import Settings
+
+
+def test_multimodal_model_role_defaults_preserve_single_endpoint() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.llm_model_chat
+    assert settings.llm_model_vision
+    assert settings.llm_heavy_model_mutual_exclusion is True
+    assert settings.llm_model_unload_on_role_switch is True
+    assert settings.ingest_peak_memory_budget_mb == 512
+
+
+def test_multimodal_model_role_settings_are_configurable() -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_model_chat="text-model",
+        llm_model_vision="vision-model",
+        llm_heavy_model_mutual_exclusion=False,
+        llm_model_unload_on_role_switch=False,
+        ingest_peak_memory_budget_mb=384,
+    )
+
+    assert settings.llm_model_chat == "text-model"
+    assert settings.llm_model_vision == "vision-model"
+    assert settings.llm_heavy_model_mutual_exclusion is False
+    assert settings.llm_model_unload_on_role_switch is False
+    assert settings.ingest_peak_memory_budget_mb == 384

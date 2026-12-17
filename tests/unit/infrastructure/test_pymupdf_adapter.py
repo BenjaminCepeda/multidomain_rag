@@ -120,6 +120,47 @@ def test_visual_chunk_ids_do_not_collide_with_text_chunks(tmp_path: Path) -> Non
     assert len(chunk_ids) == len(set(chunk_ids))
 
 
+def test_visual_surrounding_context_uses_short_near_window(tmp_path: Path) -> None:
+    """Spec 8.1: context is short/near (immediate previous paragraph + nearby caption)."""
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Seccion 1: Arquitectura", fontsize=14)
+    page.insert_text(
+        (72, 110),
+        "Parrafo lejano que describe historia general del documento y no es el inmediato anterior.",
+        fontsize=10,
+    )
+    page.insert_text(
+        (72, 160),
+        "Parrafo previo inmediato con detalle clave de la figura.",
+        fontsize=10,
+    )
+    page.insert_text((72, 200), "Figura 2: Diagrama de bloques", fontsize=10)
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 24, 24), False)
+    pixmap.set_rect(pixmap.irect, (200, 30, 30))
+    page.insert_image(fitz.Rect(72, 220, 180, 310), pixmap=pixmap)
+    pdf_path = tmp_path / "context_window.pdf"
+    doc.save(str(pdf_path))
+    doc.close()
+
+    settings = _settings(tmp_path)
+    chunks = PyMuPDFAdapter(settings).extract_chunks(str(pdf_path))
+    visuals = [chunk for chunk in chunks if chunk.is_visual]
+    assert len(visuals) == 1
+
+    metadata = visuals[0].metadata
+    ctx = str(metadata["surrounding_text_context"])
+    assert "Parrafo previo inmediato" in ctx
+    assert "Parrafo lejano" not in ctx
+    assert len(ctx) <= 280
+    # traceability remains
+    assert metadata["source"] == "context_window.pdf"
+    assert metadata["document_title"]
+    assert metadata["page"] == 1
+    assert metadata["file_hash"] == compute_file_sha256(pdf_path)
+    assert metadata.get("image_sha256")
+
+
 def test_cmyk_images_are_normalized_to_rgb_png(tmp_path: Path) -> None:
     pdf_path = tmp_path / "cmyk_manual.pdf"
     _make_cmyk_pdf(pdf_path)

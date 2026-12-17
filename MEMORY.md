@@ -8,13 +8,13 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `docs/multimodal-spec-32gb` (creada desde `develop`) |
-| Propósito de la rama | Especificación SAD multimodal (2 modelos/32GB) y optimización de proceso existente; sin cambios en `src/` ni `tests/` |
+| Rama de trabajo | `feat/multimodal-phase1-context-window` (creada desde `develop`) |
+| Propósito de la rama | Fase 1 implementación multimodal: optimización de contexto visual (SAD-04 §8.1) + config de ciclo de vida/presupuesto (SAD-02 §2.7, SAD-03 §10.1) con TDD |
 | Base de código | `develop` @ `36fc5cc` (merge PR #44, gobernanza base) |
 | Wiki | 9 nodos en `.ai-wiki/`; 50 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
 | Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado |
-| Compuertas | No ejecutadas (iteración solo documental/SAD; sin cambios en `src/` ni `tests/`) |
-| Pruebas | 177/177 pasan; cobertura 83.09% >= 80% (sin cambios en esta iteración) |
+| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ✅ (82.98%) |
+| Pruebas | 181/181 pasan (incluye 1 integración acotada D-10); cobertura 82.98% >= 80% |
 | PR | Rama anterior mergeada (PR #46). PR de esta rama lo crea/fusiona el Arquitecto |
 
 ---
@@ -37,6 +37,7 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | 2026-12-17 | Cierre D-01 en `feat/test-coverage-80`: 30 pruebas nuevas en 7 archivos (composición, presenter, STT, device factory, embedding, Qdrant, web app) | 177/177 pruebas, cobertura 83.09%, compuertas verdes |
 | 2026-12-17 | Especificación SAD multimodal en `docs/multimodal-spec-32gb` (solo `.ai-wiki/` + `MEMORY.md` + sync `maas`; sin `src/`/`tests/`) | Acuerdos registrados: 2 modelos chat/visión con exclusión mutua (32 GB RAM), contexto visual corto, tipos visuales ampliados, contratos esperados y trazabilidad |
+| 2026-12-17 | Fase 1 multimodal en `feat/multimodal-phase1-context-window` (TDD) | Contexto visual acotado a ventana corta/cercana (párrafo previo inmediato + caption cercano, máx 280 chars) en `PyMuPDFAdapter`; config `llm_heavy_model_mutual_exclusion`/`llm_model_unload_on_role_switch`/`ingest_peak_memory_budget_mb` en `Settings`; 4 pruebas nuevas (3 unit + 1 integración acotada); 181/181, 82.98% |
 
 ## 3. Hallazgos del levantamiento
 
@@ -74,7 +75,7 @@ Registro completo: [[.ai-wiki/spec-adr-observed]].
 
 | Orden | Pendiente | Referencia |
 |---|---|---|
-| 1 | **Cerrado D-01** (83.09%); sigue pendiente D-10 (integración/E2E) | [[.ai-wiki/spec-testing-quality]] |
+| 1 | **Cerrado D-01** (83.09%); D-10 parcialmente cubierto (1 integración acotada de extracción visual); faltan más E2E | [[.ai-wiki/spec-testing-quality]] |
 | 2 | Corregir D-02/D-03/D-04 en `QdrantAdapter` (min_score, exists_by_id, sparse query) | [[.ai-wiki/spec-technical-debt]] |
 | 3 | Implementar o retirar el selector de políticas de ingesta (D-05/D-06) | [[.ai-wiki/spec-legacy-baseline]] |
 | 4 | Extraer `SearchManualsUseCase` / `SynthesizeResponseUseCase` y `IChunker` (D-12) | [[.ai-wiki/spec-architecture-target]] |

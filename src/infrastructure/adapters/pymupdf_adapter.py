@@ -24,6 +24,7 @@ from src.domain.services.visual_classifier import classify_visual
 from src.domain.services.visual_embedding import (
     build_visual_embedding_text as _build_visual_embedding_text,
 )
+from src.domain.services.visual_representation import build_visual_representation
 from src.infrastructure.config.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -318,6 +319,35 @@ def _visual_label(visual_kind: str) -> str:
     return labels.get((visual_kind or "").lower(), "[IMAGEN]")
 
 
+def _extract_table_markdown(page: fitz.Page) -> str | None:
+    """Best-effort local table extraction (no VLM). Returns Markdown or None."""
+    try:
+        finder = page.find_tables()
+        tables = getattr(finder, "tables", None) or []
+    except Exception:
+        return None
+    for table in tables:
+        try:
+            data = table.extract()
+        except Exception:
+            continue
+        rows = [[_normalize(str(cell or "")) for cell in (row or [])] for row in (data or [])]
+        rows = [row for row in rows if any(cell for cell in row)]
+        if len(rows) < 2:
+            continue
+        header = rows[0]
+        body = rows[1:]
+        lines = [
+            "| " + " | ".join(header) + " |",
+            "| " + " | ".join("---" for _ in header) + " |",
+        ]
+        for row in body:
+            padded = row + [""] * (len(header) - len(row))
+            lines.append("| " + " | ".join(padded[: len(header)]) + " |")
+        return "\n".join(lines)
+    return None
+
+
 def _build_visual_content(
     document_title: str,
     document_name: str,
@@ -412,6 +442,8 @@ class PyMuPDFAdapter(IDocumentExtractor):
             if len(page_text) < MIN_TEXT_LENGTH and not images:
                 continue
 
+            page_table_markdown = _extract_table_markdown(page) if images else None
+
             if len(page_text) >= MIN_TEXT_LENGTH:
                 paragraphs = [
                     paragraph.strip()
@@ -472,6 +504,7 @@ class PyMuPDFAdapter(IDocumentExtractor):
                         page_text=page_text,
                         previous_text=previous_text,
                         page_heading=page_heading,
+                        table_markdown=page_table_markdown,
                     )
                 )
 
@@ -845,6 +878,7 @@ class PyMuPDFAdapter(IDocumentExtractor):
         page_text: str,
         previous_text: str,
         page_heading: str,
+        table_markdown: str | None = None,
     ) -> ManualChunk:
         image_title = image.title or page_heading or f"Imagen en la pagina {page_number}"
         surrounding = _surrounding_context(
@@ -864,6 +898,14 @@ class PyMuPDFAdapter(IDocumentExtractor):
         if not theme_summary:
             theme_summary = _extract_keywords(document_context_summary) or document_title
 
+        representation = build_visual_representation(
+            visual_kind=classification.visual_kind,
+            image_title=image_title,
+            context_window=surrounding,
+            page_text=page_text,
+            table_markdown=table_markdown,
+        )
+
         content = _build_visual_content(
             document_title=document_title,
             document_name=document_name,
@@ -874,6 +916,37 @@ class PyMuPDFAdapter(IDocumentExtractor):
             surrounding_text_context=surrounding,
             visual_kind=classification.visual_kind.value,
         )
+        table_md = str(representation.get("table_markdown") or "")
+        if representation.get("representation_type") == "table" and table_md:
+            content += "\nTabla (estructura):\n" + table_md
+        elif representation.get("representation_type") == "formula":
+            latex = str(representation.get("latex") or "").strip()
+            if latex:
+                content += f"\nFormula (LaTeX): {latex}"
+            variables = representation.get("variables") or []
+            if isinstance(variables, list) and variables:
+                rendered = []
+                for var in variables:
+                    if isinstance(var, dict):
+                        name = str(var.get("name", "")).strip()
+                        meaning = str(var.get("meaning", "")).strip()
+                        unit = str(var.get("unit", "")).strip()
+                        if name:
+                            piece = name
+                            if meaning:
+                                piece += f": {meaning}"
+                            if unit:
+                                piece += f" [{unit}]"
+                            rendered.append(piece)
+                if rendered:
+                    content += "\nVariables: " + "; ".join(rendered)
+        elif representation.get("representation_type") == "chart":
+            content += (
+                "\nGrafico (sintesis estructurada): "
+                f"que_mide={representation.get('what_it_measures', '')}; "
+                f"ejes_leyenda={representation.get('axes_or_legend', '')}; "
+                f"hallazgo={representation.get('main_trend_or_finding', '')}"
+            )
         embedding_text = _build_visual_embedding_text(
             document_title=document_title,
             document_name=document_name,
@@ -898,6 +971,14 @@ class PyMuPDFAdapter(IDocumentExtractor):
             "visual_treatment": classification.treatment.value,
             "visual_confidence": classification.confidence,
             "visual_reason": classification.reason,
+            "visual_representation_type": str(representation.get("representation_type", "")),
+            "visual_degraded": bool(representation.get("degraded", False)),
+            "degradation_reason": str(representation.get("degradation_reason", "")),
+            "table_markdown": str(representation.get("table_markdown", "")),
+            "latex": str(representation.get("latex", "")),
+            "chart_what_it_measures": str(representation.get("what_it_measures", "")),
+            "chart_axes_or_legend": str(representation.get("axes_or_legend", "")),
+            "chart_main_trend_or_finding": str(representation.get("main_trend_or_finding", "")),
             "image_path": image.path,
             "image_paths": image.path,
             "image_sha256": image.image_sha256,

@@ -245,3 +245,43 @@ def test_large_photo_derivative_is_downscaled_and_bounded(tmp_path: Path) -> Non
     assert Path(derivative.vision_path).is_file()
     with Image.open(derivative.thumb_path) as thumb:
         assert max(thumb.size) <= settings.vision_thumbnail_long_edge_px
+
+
+def test_visual_table_chunk_contains_traceable_representation(tmp_path: Path) -> None:
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Tabla 1: Parametros electricos", fontsize=12)
+    page.insert_text((72, 100), "Valores nominales del sistema.", fontsize=10)
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), False)
+    pixmap.set_rect(pixmap.irect, (10, 20, 30))
+    page.insert_image(fitz.Rect(72, 130, 200, 220), pixmap=pixmap)
+    pdf_path = tmp_path / "tabla.pdf"
+    doc.save(str(pdf_path))
+    doc.close()
+
+    chunks = PyMuPDFAdapter(_settings(tmp_path)).extract_chunks(str(pdf_path))
+    visual = next(chunk for chunk in chunks if chunk.is_visual)
+
+    assert visual.metadata["visual_kind"] == "table"
+    assert "table_markdown" in visual.metadata
+    assert "degradation_reason" in visual.metadata
+
+
+def test_visual_formula_chunk_contains_structured_metadata(tmp_path: Path) -> None:
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Ecuacion 1: Ley de Ohm", fontsize=12)
+    page.insert_text((72, 100), "Donde V es voltaje [V] e I es corriente [A].", fontsize=10)
+    page.insert_text((72, 120), "V = I * R", fontsize=10)
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 20, 20), False)
+    pixmap.set_rect(pixmap.irect, (10, 20, 30))
+    page.insert_image(fitz.Rect(72, 140, 200, 220), pixmap=pixmap)
+    pdf_path = tmp_path / "formula.pdf"
+    doc.save(str(pdf_path))
+    doc.close()
+
+    chunks = PyMuPDFAdapter(_settings(tmp_path)).extract_chunks(str(pdf_path))
+    visual = next(chunk for chunk in chunks if chunk.is_visual)
+
+    assert visual.metadata["visual_kind"] == "formula"
+    assert "latex" in visual.metadata

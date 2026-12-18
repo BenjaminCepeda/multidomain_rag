@@ -9,10 +9,16 @@ from threading import Lock
 
 from src.application.dtos.ingestion_dtos import IngestionRequestDTO, IngestionResultDTO
 from src.domain.models.document import ManualChunk
+from src.domain.models.visual import VisualKind
 from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.ports.embedding_service import IEmbeddingService
+from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
 from src.domain.services.file_fingerprint import compute_file_sha256
+from src.domain.services.visual_enrichment import (
+    apply_visual_enrichment,
+    enrich_visual_representation,
+)
 from src.infrastructure.config.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -29,12 +35,55 @@ class IngestManualUseCase:
         repository: IVectorRepository,
         embedding: IEmbeddingService,
         settings: Settings | None = None,
+        llm_engine: ILLMEngine | None = None,
     ) -> None:
         self._extractor: IDocumentExtractor = extractor
         self._repository: IVectorRepository = repository
         self._embedding: IEmbeddingService = embedding
         self._settings = settings or Settings()
         self._max_workers = int(getattr(self._settings, "ingest_max_workers", 4))
+        self._llm_engine = llm_engine
+
+    def _enrich_visual_chunks(self, chunks: list[ManualChunk]) -> list[ManualChunk]:
+        if self._llm_engine is None:
+            return chunks
+        enrichable = {VisualKind.TABLE.value, VisualKind.FORMULA.value, VisualKind.CHART.value}
+        enriched: list[ManualChunk] = []
+        for chunk in chunks:
+            if not chunk.is_visual:
+                enriched.append(chunk)
+                continue
+            kind_raw = str(chunk.metadata.get("visual_kind", ""))
+            degraded = bool(chunk.metadata.get("visual_degraded", False))
+            image_path = str(chunk.metadata.get("image_path", "")).strip()
+            if kind_raw not in enrichable or not degraded or not image_path:
+                enriched.append(chunk)
+                continue
+            if not os.path.exists(image_path):
+                enriched.append(chunk)
+                continue
+            try:
+                visual_kind = VisualKind(kind_raw)
+            except ValueError:
+                enriched.append(chunk)
+                continue
+            try:
+                rep = enrich_visual_representation(
+                    llm_engine=self._llm_engine,
+                    image_path=image_path,
+                    visual_kind=visual_kind,
+                    image_title=str(chunk.metadata.get("image_title", "")),
+                    context_window=str(chunk.metadata.get("surrounding_text_context", "")),
+                )
+                enriched.append(apply_visual_enrichment(chunk, rep))
+            except Exception as exc:
+                logger.warning(
+                    "VISUAL_ENRICHMENT | action=skipped | kind=%s | error_type=%s",
+                    kind_raw,
+                    type(exc).__name__,
+                )
+                enriched.append(chunk)
+        return enriched
 
     def _process_file(
         self, path_str: str, file_hash: str
@@ -42,6 +91,7 @@ class IngestManualUseCase:
         images_count = 0
         try:
             chunks = self._extractor.extract_chunks(path_str, file_hash=file_hash)
+            chunks = self._enrich_visual_chunks(chunks)
             for c in chunks:
                 try:
                     if not c.is_visual:

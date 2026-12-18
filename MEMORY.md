@@ -8,13 +8,13 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `feat/multimodal-phase3-structured-extraction` (creada desde `develop`) |
-| Propósito de la rama | Fase 3 multimodal: extracción/representación estructurada por tipo visual + ampliación E2E (D-10) flujo visual completo con dobles deterministas |
+| Rama de trabajo | `feat/multimodal-phase4-vision-pixel-extraction` (creada desde `develop`) |
+| Propósito de la rama | Fase 4 multimodal: ruta VLM de extracción profunda desde píxeles sobre contrato Fase 3 + config modelo visión oficial + cierre D-10 con dobles deterministas |
 | Base de código | `develop` @ `36fc5cc` (merge PR #44, gobernanza base) |
 | Wiki | 9 nodos en `.ai-wiki/`; 50 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
 | Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado |
 | Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ✅ (82.98%) |
-| Pruebas | 198/198 pasan (incluye 2 integración/E2E acotadas D-10); cobertura 83.04% >= 80% |
+| Pruebas | 207/207 pasan (incluye E2E D-10 con ruta VLM enriquecimiento por dobles); cobertura 82.24% >= 80% |
 | PR | Rama anterior mergeada (PR #46). PR de esta rama lo crea/fusiona el Arquitecto |
 
 ---
@@ -40,6 +40,7 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 | 2026-12-17 | Fase 1 multimodal en `feat/multimodal-phase1-context-window` (TDD) | Contexto visual acotado a ventana corta/cercana (párrafo previo inmediato + caption cercano, máx 280 chars) en `PyMuPDFAdapter`; config `llm_heavy_model_mutual_exclusion`/`llm_model_unload_on_role_switch`/`ingest_peak_memory_budget_mb` en `Settings`; 4 pruebas nuevas (3 unit + 1 integración acotada); 181/181, 82.98% |
 | 2026-12-17 | Fase 2 multimodal en `feat/multimodal-phase2-visual-lifecycle` (TDD) | `VisualKind/VisualTreatment/VisualClassification` + clasificador conservador (tabla/fórmula/gráfico/decorativa/unknown); metadatos `visual_kind/treatment/confidence/reason` y etiqueta por tipo en extracción; exclusión de decorativas en evidencia visual; `ModelLifecycleManager` con exclusión mutua de roles y liberación best-effort en cambio de rol, integrado en `LocalLLMAdapter`; 10 pruebas nuevas; 191/191, 83.48% |
 | 2026-12-17 | Fase 3 multimodal en `feat/multimodal-phase3-structured-extraction` (TDD) | Representación estructurada determinista por tipo (tabla Markdown best-effort con PyMuPDF, fórmula LaTeX/variables desde contexto, gráfico síntesis estructurada) con degradación trazable (`degradation_reason`/`visual_degraded`); metadatos de representación en chunks; E2E integración ingesta→orquestación visual con dobles deterministas (sin Qdrant/LLM real); 7 pruebas nuevas; 198/198, 83.04% |
+| 2026-12-17 | Fase 4 multimodal en `feat/multimodal-phase4-vision-pixel-extraction` (TDD) | Default `llm_model_vision` actualizado a `qwen2.5-vl-7b-instruct` (oficial LM Studio, Q4_K_M, 6.04 GB, `n_ctx=8192`, concurrencia 1, Flash Attention ON) manteniendo exclusión mutua/budget 512 MB; ruta VLM de enriquecimiento pixel sobre contrato Fase 3 (`visual_enrichment` + wiring opcional en `IngestManualUseCase`) solo para `table/formula/chart` degradados con `image_path`; degradación trazable (`vlm_unavailable`/`vision_unsupported`/`vlm_output_unparseable`/`vlm_error`); visión usa `llm_vision_read_timeout_seconds` (45s) confirmado en adaptador; E2E D-10 con doble VLM determinista; 9 pruebas nuevas; 207/207, 82.24% |
 
 ## 3. Hallazgos del levantamiento
 

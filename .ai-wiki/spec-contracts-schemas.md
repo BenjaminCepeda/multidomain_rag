@@ -136,6 +136,11 @@ Regla: `DECORATIVE` => `treatment=SKIP_DECORATIVE`, no llamada VLM, no evidencia
 | Título/pie embebido | `extracted_title_or_caption`, `anchor_metadata` | Extraer desde imagen solo si falta texto previo externo; anclar con metadatos doc/página |
 | Decorativa (`DECORATIVE`) | `skip_reason` | Sin análisis VLM profundo; sin indexación como evidencia analítica |
 
+Campos de control implementados (Fase 3/4, metadata de chunk visual):
+- `visual_representation_type`, `visual_degraded` (bool), `degradation_reason` (código trazable), `visual_representation_source` (`local`/`vlm`).
+- Tabla: `table_markdown`; Fórmula: `latex`; Gráfico: `chart_what_it_measures`, `chart_axes_or_legend`, `chart_main_trend_or_finding`.
+- La ruta VLM (Fase 4) solo enriquece `table/formula/chart` degradados con `image_path` existente; fallos producen degradación trazable sin romper ingesta.
+
 ### 10.5 Puertos/servicios esperados (hexagonal)
 
 Sin romper puertos actuales; extensión prevista:

@@ -20,16 +20,19 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 - **Entre código y especificación:** cada módulo anclado lleva un comentario `Spec anchor:` seguido del wikilink del nodo; cada nodo SAD incluye su tabla de `Anclas de código`. La dirección código → spec se mantiene en el comentario y la dirección spec → código en la tabla.
 - **Sin Markdown disperso:** el único `.md` fuera de `.ai-wiki/` es `README.md` (documentación para humanos) y `AGENTS.md` (gobernanza). La SAD raíz fue migrada a [[.ai-wiki/spec-architecture-target]].
 
-## 2. Estado de compuertas (línea base, rama `docs/legacy-architecture-baseline`)
+## 2. Estado de compuertas (línea base vigente, `develop` post Fase 3 / trabajo Fase 4)
 
 | Compuerta | Comando | Resultado |
 |---|---|---|
 | Lint | `uv run --no-sync ruff check .` | ✅ `All checks passed!` |
-| Formato | `uv run --no-sync ruff format --check .` | ✅ `67 files already formatted` |
-| Tipado | `uv run --no-sync python -m mypy` | ✅ `Success: no issues found in 46 source files` |
-| Pruebas + cobertura | `uv run --no-sync python -m pytest` | ✅ **177/177 pruebas pasan**, cobertura `83.09% >= 80%` (D-01 cerrada en `feat/test-coverage-80`) |
+| Formato | `uv run --no-sync ruff format --check .` | ✅ `ruff format --check` en verde |
+| Tipado | `uv run --no-sync python -m mypy` | ✅ `Success` (mypy estricto) |
+| Pruebas + cobertura | `uv run --no-sync python -m pytest` | ✅ **198/198 pruebas pasan**, cobertura **83.04% >= 80%** (línea base post Fase 3; Fase 4 en curso) |
 
-Decisión del Arquitecto (2026-12-17, rama anterior): se documentó la brecha D-01. Cierre (2026-12-17, `feat/test-coverage-80`): cobertura elevada a 83.09% con 30 pruebas nuevas; D-01 cerrada. Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
+Notas:
+- D-01 cerrada en `feat/test-coverage-80` (cobertura >=80%). Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
+- Fases 1–3 implementadas y mergeadas: contexto visual corto/cercano (Fase 1), clasificación conservadora + ciclo de vida/exclusión mutua (Fase 2), representación estructurada determinista por tipo con degradación trazable + E2E D-10 con dobles (Fase 3).
+- Modelo oficial de visión (confirmado): `qwen2.5-vl-7b-instruct` (`Qwen2.5 VL 7B Instruct - Q4_K_M`, `n_ctx=8192`, concurrencia 1, Flash Attention ON) en `.env` como `LLM_MODEL_VISION`; chat `qwen3-14b`; exclusión mutua manual/presupuesto 32 GB WSL. Fase 4 integra ruta VLM sobre contrato Fase 3 con degradación trazable.
 
 ## 3. Regla de cambio
 

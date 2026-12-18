@@ -254,3 +254,66 @@ def test_ingestion_fails_open_when_hash_lookup_errors(tmp_path: Path) -> None:
     assert result.chunks_indexed == 1
     assert result.skipped_duplicates == 0
     assert repository.upserted
+
+
+def test_ingestion_enriches_degraded_visual_with_vlm(tmp_path: Path) -> None:
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake-pdf-vlm")
+    file_hash = compute_file_sha256(source)
+    image_path = tmp_path / "img.png"
+    image_path.write_bytes(b"fakepng")
+
+    class FakeVisionLLM:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str | None]] = []
+
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            self.calls.append((image_path, question))
+            return "| Param | Valor |\n| --- | --- |\n| V | 5V |"
+
+    visual = ManualChunk(
+        chunk_id=ChunkId.build(
+            document_id=DocumentId.from_source(str(source)),
+            section=None,
+            page=1,
+            index=0,
+        ),
+        content="Tabla 1\nContexto: datos",
+        page=1,
+        is_visual=True,
+        metadata={
+            "source": "manual.pdf",
+            "file_hash": file_hash,
+            "visual_kind": "table",
+            "visual_representation_type": "table",
+            "visual_degraded": True,
+            "degradation_reason": "table_structure_unavailable",
+            "table_markdown": "",
+            "image_path": str(image_path),
+        },
+    )
+    extractor = StubExtractor([visual])
+    embedding = RecordingEmbedding()
+    repository = RecordingRepository()
+    llm = FakeVisionLLM()
+    settings = Settings(
+        _env_file=None,
+        data_files_path=str(tmp_path / "data"),
+        ingest_max_workers=1,
+    )
+    use_case = IngestManualUseCase(
+        extractor=extractor,
+        repository=repository,
+        embedding=embedding,
+        settings=settings,
+        llm_engine=llm,  # type: ignore[arg-type]
+    )
+
+    result = use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    assert result.chunks_indexed == 1
+    assert llm.calls
+    stored = repository.upserted[0]
+    assert stored.metadata["visual_degraded"] is False
+    assert stored.metadata["visual_representation_source"] == "vlm"
+    assert "| V | 5V |" in str(stored.metadata.get("table_markdown", ""))

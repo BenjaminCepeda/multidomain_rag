@@ -45,44 +45,87 @@ class IngestManualUseCase:
         self._llm_engine = llm_engine
 
     def _enrich_visual_chunks(self, chunks: list[ManualChunk]) -> list[ManualChunk]:
-        if self._llm_engine is None:
+        if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
             return chunks
-        enrichable = {VisualKind.TABLE.value, VisualKind.FORMULA.value, VisualKind.CHART.value}
+        structured = {VisualKind.TABLE.value, VisualKind.FORMULA.value, VisualKind.CHART.value}
+        analytic_unknown = {VisualKind.FIGURE.value, VisualKind.UNKNOWN.value}
+        skip_kinds = {VisualKind.DECORATIVE.value}
         enriched: list[ManualChunk] = []
+        started = time.perf_counter()
+        counters = {"enriched": 0, "degraded": 0, "skipped": 0}
         for chunk in chunks:
             if not chunk.is_visual:
                 enriched.append(chunk)
                 continue
-            kind_raw = str(chunk.metadata.get("visual_kind", ""))
+            kind_raw = str(chunk.metadata.get("visual_kind", "")).strip().lower()
+            treatment = str(chunk.metadata.get("visual_treatment", "")).strip().lower()
             degraded = bool(chunk.metadata.get("visual_degraded", False))
+            surrounding = str(chunk.metadata.get("surrounding_text_context", "")).strip()
             image_path = str(chunk.metadata.get("image_path", "")).strip()
-            if kind_raw not in enrichable or not degraded or not image_path:
+            if (
+                kind_raw in skip_kinds
+                or treatment == "skip_decorative"
+                or kind_raw not in structured | analytic_unknown
+                or not image_path
+                or not os.path.exists(image_path)
+            ):
+                counters["skipped"] += 1
                 enriched.append(chunk)
                 continue
-            if not os.path.exists(image_path):
+
+            needs_enrichment = degraded or (kind_raw in analytic_unknown and not surrounding)
+            if not needs_enrichment:
+                counters["skipped"] += 1
                 enriched.append(chunk)
                 continue
+
             try:
                 visual_kind = VisualKind(kind_raw)
             except ValueError:
+                counters["skipped"] += 1
                 enriched.append(chunk)
                 continue
+
+            call_started = time.perf_counter()
             try:
                 rep = enrich_visual_representation(
                     llm_engine=self._llm_engine,
                     image_path=image_path,
                     visual_kind=visual_kind,
                     image_title=str(chunk.metadata.get("image_title", "")),
-                    context_window=str(chunk.metadata.get("surrounding_text_context", "")),
+                    context_window=surrounding,
                 )
-                enriched.append(apply_visual_enrichment(chunk, rep))
+                result_chunk = apply_visual_enrichment(chunk, rep)
+                if bool(rep.get("degraded", False)):
+                    counters["degraded"] += 1
+                else:
+                    counters["enriched"] += 1
+                logger.info(
+                    "VISUAL_ENRICHMENT | kind=%s | action=%s | reason=%s | elapsed_ms=%.1f",
+                    kind_raw,
+                    "degraded" if bool(rep.get("degraded", False)) else "enriched",
+                    str(rep.get("degradation_reason") or "none"),
+                    (time.perf_counter() - call_started) * 1000,
+                )
+                enriched.append(result_chunk)
             except Exception as exc:
+                counters["skipped"] += 1
                 logger.warning(
-                    "VISUAL_ENRICHMENT | action=skipped | kind=%s | error_type=%s",
+                    "VISUAL_ENRICHMENT | kind=%s | action=skipped | reason=%s | elapsed_ms=%.1f",
                     kind_raw,
                     type(exc).__name__,
+                    (time.perf_counter() - call_started) * 1000,
                 )
                 enriched.append(chunk)
+        logger.info(
+            "VISUAL_ENRICHMENT_SUMMARY | chunks=%d | enriched=%d | degraded=%d | "
+            "skipped=%d | elapsed_ms=%.1f",
+            len(chunks),
+            counters["enriched"],
+            counters["degraded"],
+            counters["skipped"],
+            (time.perf_counter() - started) * 1000,
+        )
         return enriched
 
     def _process_file(

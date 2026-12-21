@@ -28,3 +28,15 @@ def test_multimodal_model_role_settings_are_configurable() -> None:
     assert settings.llm_heavy_model_mutual_exclusion is False
     assert settings.llm_model_unload_on_role_switch is False
     assert settings.ingest_peak_memory_budget_mb == 384
+
+
+def test_vlm_ingestion_enrichment_is_explicitly_disabled_by_default() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.ingest_vlm_enrichment_enabled is False
+
+
+def test_vlm_ingestion_enrichment_is_configurable() -> None:
+    settings = Settings(_env_file=None, ingest_vlm_enrichment_enabled=True)
+
+    assert settings.ingest_vlm_enrichment_enabled is True

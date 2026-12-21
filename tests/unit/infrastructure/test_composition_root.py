@@ -65,3 +65,26 @@ def test_composition_root_defaults_settings() -> None:
         mp.setattr(root_module, "STTAdapter", lambda model_size, device: object())
         ctx = CompositionRoot().build()
         assert ctx.settings is not None
+
+
+def test_composition_root_injects_vlm_engine_into_ingest_when_enabled(
+    patched_adapters: dict[str, object],
+) -> None:
+    from src.infrastructure.config.settings import Settings
+
+    real_settings = Settings(_env_file=None, ingest_vlm_enrichment_enabled=True)
+    ctx = CompositionRoot(settings=real_settings).build()  # type: ignore[arg-type]
+
+    ingest = ctx.ingest_use_case
+    assert getattr(ingest, "_llm_engine", None) is patched_adapters["llm"]
+
+
+def test_composition_root_omits_vlm_engine_when_disabled(
+    patched_adapters: dict[str, object],
+) -> None:
+    from src.infrastructure.config.settings import Settings
+
+    real_settings = Settings(_env_file=None, ingest_vlm_enrichment_enabled=False)
+    ctx = CompositionRoot(settings=real_settings).build()  # type: ignore[arg-type]
+
+    assert getattr(ctx.ingest_use_case, "_llm_engine", None) is None

@@ -19,7 +19,7 @@ Dependencias principales: `gradio==5.29.0`, `requests==2.32.3`, `audioop-lts==0.
 
 | Servicio | Configuración por defecto | Observación |
 |---|---|---|
-| LM Studio | `LLM_ENDPOINT` en `.env` (OpenAI-compatible, `/v1`); modelos `LLM_MODEL_CHAT` / `LLM_MODEL_VISION` (`qwen3-14b` por defecto en código) | El proveedor alternativo documentado en `.env` es Ollama, con endpoints/modelos comentados |
+| LM Studio | `LLM_ENDPOINT` en `.env` (OpenAI-compatible, `/v1`); `LLM_MODEL_CHAT=qwen3-14b`, `LLM_MODEL_VISION=qwen2.5-vl-7b-instruct` (defaults en código alineados al smoke 2026-12-21) | El proveedor alternativo documentado en `.env` es Ollama, con endpoints/modelos comentados |
 | Qdrant | `QDRANT_URL` en `.env`; fallback automático a `QDRANT_DEFAULT_LOCAL_PATH=./.qdrant_data` si falla el remoto | Colección `technical_docs`; `qdrant_timeout_seconds=2.0` |
 | Embeddings | `BAAI/bge-m3`, 1024 dims, `HF_MODEL_CACHE=./.cache/models` | Caché local observada de ~4.3 GB: no cargar modelos duplicados |
 | STT | Faster-Whisper `base`, `device=cpu`, `compute_type=int8` | Requiere PyAV; `pydub` invoca `ffmpeg` del sistema |
@@ -27,7 +27,7 @@ Dependencias principales: `gradio==5.29.0`, `requests==2.32.3`, `audioop-lts==0.
 
 ## 3. Variables de entorno (solo nombres; valores redactados)
 
-`LLM_ENDPOINT`, `LLM_MODEL_CHAT`, `LLM_MODEL_VISION`, `LLM_TIMEOUT_SECONDS`, `DATA_FILES_PATH`, `EXTRACTED_IMAGES_PATH`, `PROCESSED_FILES_PATH`, `RAW_FILES_PATH`, `QDRANT_URL`, `QDRANT_DEFAULT_LOCAL_PATH`, `QDRANT_COLLECTION_NAME`, `EMBEDDING_MODEL_NAME`, `EMBEDDING_VECTOR_DIM`, `HF_MODEL_CACHE`, `INGEST_MAX_WORKERS`. El archivo `.env` está git-ignorado; no existe `.env.example` (D-13).
+`LLM_ENDPOINT`, `LLM_MODEL_CHAT`, `LLM_MODEL_VISION`, `LLM_TIMEOUT_SECONDS`, `DATA_FILES_PATH`, `EXTRACTED_IMAGES_PATH`, `PROCESSED_FILES_PATH`, `RAW_FILES_PATH`, `QDRANT_URL`, `QDRANT_DEFAULT_LOCAL_PATH`, `QDRANT_COLLECTION_NAME`, `EMBEDDING_MODEL_NAME`, `EMBEDDING_VECTOR_DIM`, `HF_MODEL_CACHE`, `INGEST_MAX_WORKERS`, `INGEST_VLM_ENRICHMENT_ENABLED` (control explícito de enriquecimiento VLM en ingesta; default `False`). El archivo `.env` está git-ignorado; no existe `.env.example` (D-13).
 
 Excepciones a la centralización, documentadas en D-07: `ORT_INTRA_THREADS`, `ORT_INTER_THREADS` y `HF_MODEL_CACHE` leídos con `os.getenv` fuera de `Settings`.
 

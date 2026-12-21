@@ -186,6 +186,21 @@ class OrchestrateAgentUseCase:
                         evidence_start = time.perf_counter()
                         visual_evidence = self._collect_visual_evidence(query_vector, candidates)
                         evidence_seconds = time.perf_counter() - evidence_start
+                    elif self._needs_visual_evidence(chunks):
+                        # Degraded/low-density analytic visuals are not fully
+                        # represented by their text chunk: keep synthesis text
+                        # only, but surface the original figure as traceable
+                        # evidence for the UI/VLM evidence path.
+                        current_phase = "evidence"
+                        evidence_start = time.perf_counter()
+                        visual_evidence = self._collect_visual_evidence(query_vector, candidates)
+                        evidence_seconds = time.perf_counter() - evidence_start
+                        logger.info(
+                            "VISUAL_EVIDENCE | turn_id=%s | reason=visual_chunk_needs_evidence | "
+                            "selected=%d",
+                            turn_id,
+                            len(visual_evidence),
+                        )
                     else:
                         # Text-only policy: a conceptual search must not attach
                         # figures even when their similarity crosses a global
@@ -635,6 +650,31 @@ class OrchestrateAgentUseCase:
             theme_summary=theme_summary,
             surrounding_text_context=surrounding,
         )
+
+    @staticmethod
+    def _needs_visual_evidence(chunks: Sequence[ManualChunk]) -> bool:
+        """Detect retrieved analytic visuals whose text chunk is insufficient.
+
+        Decorative visuals and chunks without an image path never trigger the
+        evidence path. This is intentionally conservative: plain conceptual
+        searches keep the existing text-only policy.
+        """
+        for chunk in chunks:
+            if not chunk.is_visual:
+                continue
+            kind = str(chunk.metadata.get("visual_kind", "")).strip().lower()
+            treatment = str(chunk.metadata.get("visual_treatment", "")).strip().lower()
+            if kind == "decorative" or treatment == "skip_decorative":
+                continue
+            if not chunk.metadata.get("image_path") and not chunk.metadata.get("image_paths"):
+                continue
+            if not bool(chunk.metadata.get("visual_degraded", False)):
+                continue
+            kind = str(chunk.metadata.get("visual_kind", "")).strip().lower()
+            if kind not in {"table", "formula", "chart", "figure", "unknown"}:
+                continue
+            return True
+        return False
 
     def _collect_visual_evidence(
         self,

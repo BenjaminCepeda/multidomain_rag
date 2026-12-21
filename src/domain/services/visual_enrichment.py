@@ -243,6 +243,11 @@ def apply_visual_enrichment(chunk: ManualChunk, representation: dict[str, Any]) 
                 "\nGrafico (sintesis estructurada VLM): "
                 f"que_mide={measures}; ejes_leyenda={axes}; hallazgo={finding}"
             )
+    else:
+        description = str(representation.get("description") or "").strip()
+        if description and not degraded:
+            metadata["visual_description"] = description[:500]
+            content += "\nDescripcion VLM: " + description[:500]
 
     return ManualChunk(
         chunk_id=chunk.chunk_id,

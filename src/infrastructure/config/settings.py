@@ -31,6 +31,9 @@ class Settings(BaseSettings):
     llm_heavy_model_mutual_exclusion: bool = Field(default=True)
     llm_model_unload_on_role_switch: bool = Field(default=True)
     ingest_peak_memory_budget_mb: int = Field(default=512, ge=128, le=32768)
+    # Opt-in VLM enrichment during ingestion. When disabled (default) the
+    # use case stays deterministic and no vision model role is activated.
+    ingest_vlm_enrichment_enabled: bool = Field(default=False)
 
     # --- Router governance ---
     # Classification of three options never needs a long completion: the

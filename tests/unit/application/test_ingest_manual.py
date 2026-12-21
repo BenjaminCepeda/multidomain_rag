@@ -300,6 +300,7 @@ def test_ingestion_enriches_degraded_visual_with_vlm(tmp_path: Path) -> None:
         _env_file=None,
         data_files_path=str(tmp_path / "data"),
         ingest_max_workers=1,
+        ingest_vlm_enrichment_enabled=True,
     )
     use_case = IngestManualUseCase(
         extractor=extractor,
@@ -317,3 +318,114 @@ def test_ingestion_enriches_degraded_visual_with_vlm(tmp_path: Path) -> None:
     assert stored.metadata["visual_degraded"] is False
     assert stored.metadata["visual_representation_source"] == "vlm"
     assert "| V | 5V |" in str(stored.metadata.get("table_markdown", ""))
+
+
+def test_ingestion_enriches_degraded_analytic_figure_with_vlm(tmp_path: Path) -> None:
+    source = tmp_path / "figure.pdf"
+    source.write_bytes(b"fake-pdf-figure")
+    file_hash = compute_file_sha256(source)
+    image_path = tmp_path / "img.png"
+    image_path.write_bytes(b"fakepng")
+
+    class FakeVisionLLM:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str | None]] = []
+
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            self.calls.append((image_path, question))
+            return "La diapositiva muestra la evolucion cronologica de NBS."
+
+    visual = ManualChunk(
+        chunk_id=ChunkId.build(
+            document_id=DocumentId.from_source(str(source)),
+            section=None,
+            page=8,
+            index=0,
+        ),
+        content="[IMAGEN] Diapositiva 8",
+        page=8,
+        is_visual=True,
+        metadata={
+            "source": "figure.pdf",
+            "file_hash": file_hash,
+            "visual_kind": "figure",
+            "visual_treatment": "vlm_deep_analysis",
+            "visual_degraded": False,
+            "degradation_reason": "",
+            "surrounding_text_context": "",
+            "image_title": "",
+            "table_markdown": "",
+            "image_path": str(image_path),
+        },
+    )
+    extractor = StubExtractor([visual])
+    embedding = RecordingEmbedding()
+    repository = RecordingRepository()
+    llm = FakeVisionLLM()
+    settings = Settings(
+        _env_file=None,
+        data_files_path=str(tmp_path / "data"),
+        ingest_max_workers=1,
+        ingest_vlm_enrichment_enabled=True,
+    )
+    use_case = IngestManualUseCase(
+        extractor=extractor,
+        repository=repository,
+        embedding=embedding,
+        settings=settings,
+        llm_engine=llm,  # type: ignore[arg-type]
+    )
+
+    result = use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    assert result.chunks_indexed == 1
+    assert len(llm.calls) == 1
+    stored = repository.upserted[0]
+    assert stored.metadata["visual_representation_source"] == "vlm"
+    assert "evolucion cronologica" in stored.content
+
+
+def test_ingestion_skips_decorative_visual_even_with_vlm(tmp_path: Path) -> None:
+    source = tmp_path / "decorative.pdf"
+    source.write_bytes(b"fake")
+    image_path = tmp_path / "icon.png"
+    image_path.write_bytes(b"png")
+
+    class FailIfCalledLLM:
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            raise AssertionError("VLM must not be called for decorative visuals")
+
+    visual = ManualChunk(
+        chunk_id=ChunkId.build(
+            document_id=DocumentId.from_source(str(source)),
+            section=None,
+            page=1,
+            index=0,
+        ),
+        content="[IMAGEN] icono",
+        page=1,
+        is_visual=True,
+        metadata={
+            "visual_kind": "decorative",
+            "visual_treatment": "skip_decorative",
+            "visual_degraded": False,
+            "image_path": str(image_path),
+        },
+    )
+    settings = Settings(
+        _env_file=None,
+        data_files_path=str(tmp_path / "data"),
+        ingest_max_workers=1,
+        ingest_vlm_enrichment_enabled=True,
+    )
+    use_case = IngestManualUseCase(
+        extractor=StubExtractor([visual]),
+        repository=RecordingRepository(),
+        embedding=RecordingEmbedding(),
+        settings=settings,
+        llm_engine=FailIfCalledLLM(),  # type: ignore[arg-type]
+    )
+
+    result = use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    assert result.chunks_indexed == 1

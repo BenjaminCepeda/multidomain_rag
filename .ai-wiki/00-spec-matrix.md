@@ -31,8 +31,9 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 
 Notas:
 - D-01 cerrada en `feat/test-coverage-80` (cobertura >=80%). Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
-- Fases 1–3 implementadas y mergeadas: contexto visual corto/cercano (Fase 1), clasificación conservadora + ciclo de vida/exclusión mutua (Fase 2), representación estructurada determinista por tipo con degradación trazable + E2E D-10 con dobles (Fase 3).
+- Fases 1–4 implementadas y mergeadas: contexto visual corto/cercano (Fase 1), clasificación conservadora + ciclo de vida/exclusión mutua (Fase 2), representación estructurada determinista por tipo con degradación trazable + E2E D-10 con dobles (Fase 3), ruta VLM desde píxeles (Fase 4).
 - Modelo oficial de visión (confirmado): `qwen2.5-vl-7b-instruct` (`Qwen2.5 VL 7B Instruct - Q4_K_M`, `n_ctx=8192`, concurrencia 1, Flash Attention ON) en `.env` como `LLM_MODEL_VISION`; chat `qwen3-14b`; exclusión mutua manual/presupuesto 32 GB WSL. Fase 4 integra ruta VLM sobre contrato Fase 3 con degradación trazable.
+- Corrección smoke 2026-12-21 (SAD-03 §10.4/§10.5, SAD-04 §8.5): wiring explícito de `llm_engine` desde `CompositionRoot` bajo `ingest_vlm_enrichment_enabled`, enriquecimiento de figuras degradadas y escalado de evidencia visual en `buscar_manual` con dobles deterministas D-10.
 
 ## 3. Regla de cambio
 

@@ -139,7 +139,8 @@ Regla: `DECORATIVE` => `treatment=SKIP_DECORATIVE`, no llamada VLM, no evidencia
 Campos de control implementados (Fase 3/4, metadata de chunk visual):
 - `visual_representation_type`, `visual_degraded` (bool), `degradation_reason` (código trazable), `visual_representation_source` (`local`/`vlm`).
 - Tabla: `table_markdown`; Fórmula: `latex`; Gráfico: `chart_what_it_measures`, `chart_axes_or_legend`, `chart_main_trend_or_finding`.
-- La ruta VLM (Fase 4) solo enriquece `table/formula/chart` degradados con `image_path` existente; fallos producen degradación trazable sin romper ingesta.
+- La ruta VLM (Fase 4) enriquece `table/formula/chart` degradados con `image_path` existente y, tras la corrección smoke 2026-21-12, también `figure/unknown` con tratamiento `VLM_DEEP_ANALYSIS` y contexto textual insuficiente; fallos producen degradación trazable sin romper ingesta.
+- `Settings.ingest_vlm_enrichment_enabled` controla explícitamente el enriquecimiento VLM en ingesta (default `False`). `CompositionRoot` inyecta `llm_engine` en `IngestManualUseCase` solo cuando el flag está activo; el lifecycle de modelos existente conserva exclusión mutua 32 GB.
 
 ### 10.5 Puertos/servicios esperados (hexagonal)
 

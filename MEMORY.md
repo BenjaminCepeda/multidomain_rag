@@ -8,13 +8,13 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `fix/service-status-role-precheck` (creada desde `develop`) |
-| Propósito de la rama | Cierre v1.0.0: estado de servicio por rol (pasivo), preflight fail-fast VLM en ingesta y coherencia de timeouts/concurrencia |
+| Rama de trabajo | `fix/vlm-ingest-timeout-contention` (creada desde `develop`) |
+| Propósito de la rama | Cierre v1.0.0: contención de concurrencia/timeout VLM en ingesta y abort fail-fast ante indisponibilidad sostenida |
 | Base de código | `develop` @ `36fc5cc` (merge PR #44, gobernanza base) |
 | Wiki | 9 nodos en `.ai-wiki/`; 50 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
 | Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado |
-| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ✅ (83.21%) · `just gate` ✅ |
-| Pruebas | 238/238 pasan (E2E D-10 + disponibilidad de roles + preflight VLM); cobertura 83.21% >= 80% |
+| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ✅ (83.42%) · `just gate` ✅ |
+| Pruebas | 241/241 pasan (E2E D-10 + disponibilidad de roles + preflight/contención VLM); cobertura 83.42% >= 80% |
 | PR | PRs previos mergeados (#53). PR de esta rama lo crea/fusiona el Arquitecto |
 
 ---
@@ -46,6 +46,8 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 | 2026-12-21 | Revisión arquitectónica v1.0.0 en `fix/multimodal-vlm-wiring-query-policy` (RED→GREEN→REFACTOR) | Contrato congelado en [[.ai-wiki/spec-contracts-schemas]] §10.7 y [[.ai-wiki/spec-multimodal-flows]] §8.6: `visual_enrichment_policy.py` decide elegibilidad sin consultar `visual_degraded`/contexto; artefacto canónico `vision_path`→`vision_paths`→`image_path`→`image_paths` (miniaturas excluidas); taxonomía cerrada agregada en `VISUAL_ENRICHMENT_SUMMARY`; versión `1.1.0` como criterio de reingesta/invalidación; sufijos visuales unificados en dominio; 12 pruebas nuevas; 227/227, 83.34% |
 
 | 2026-12-21 | Cierre v1.0.0 en `fix/service-status-role-precheck` (TDD) | Estado de servicio expone disponibilidad independiente texto/visión por `GET /models` pasivo (sin inferencia/cambio de rol); `IngestManualUseCase` bloquea fail-fast cuando VLM habilitado y falta rol/precheck falla (evita corpus parcialmente enriquecido); `llm_queue_timeout_seconds` default 60s >= `llm_vision_read_timeout_seconds` 45s; taxonomía cerrada (`RoleAvailabilityReason`, `INGEST_PREFLIGHT`); UI sin rutas/secretos/trazas; 237/237, 83.21% |
+
+| 2026-12-21 | Contención VLM en `fix/vlm-ingest-timeout-contention` (TDD) | Evaluación controlada sobre corpus `data/smoke_test` (2 PDFs, 119 piezas visuales): con VLM habilitado y fallos sostenidos se observó contención (max_active=2 con 4 workers) y corrida prolongada sin abort. Se fija cap a 1 worker efectivo cuando VLM habilitado y abort fail-fast ante `vlm_unavailable`/`vlm_timeout`/`vision_unsupported` consecutivos (sin persistencia parcial). Resultado: 4 llamadas VLM, max_active=1, abort seguro en ~4.35s (simulado). Preflight/estado dual preservados. |
 
 ## 3. Hallazgos del levantamiento
 

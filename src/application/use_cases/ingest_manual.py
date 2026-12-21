@@ -55,6 +55,12 @@ class IngestManualUseCase:
         self._max_workers = int(getattr(self._settings, "ingest_max_workers", 4))
         self._llm_engine = llm_engine
 
+    def _effective_max_workers(self) -> int:
+        """Contain VLM contention: one file worker when serialized VLM is active."""
+        if self._llm_engine is not None and self._settings.ingest_vlm_enrichment_enabled:
+            return 1
+        return max(1, self._max_workers)
+
     def _enrich_visual_chunks(self, chunks: list[ManualChunk]) -> list[ManualChunk]:
         """Enrich eligible visual chunks using the pure domain policy.
 
@@ -73,6 +79,8 @@ class IngestManualUseCase:
         degraded_count = 0
         pre_degraded_count = 0
         no_context_count = 0
+        consecutive_unavailable = 0
+        max_consecutive_unavailable = 2
 
         for chunk in chunks:
             plan = plan_visual_enrichment(chunk)
@@ -112,8 +120,13 @@ class IngestManualUseCase:
                 if degraded:
                     degraded_count += 1
                     degrade_reasons[reason_code] += 1
+                    if reason_code in {"vlm_unavailable", "vlm_timeout", "vision_unsupported"}:
+                        consecutive_unavailable += 1
+                    else:
+                        consecutive_unavailable = 0
                 else:
                     enriched_count += 1
+                    consecutive_unavailable = 0
                 logger.info(
                     "VISUAL_ENRICHMENT | kind=%s | action=%s | reason=%s | elapsed_ms=%.1f",
                     plan.visual_kind.value,
@@ -122,6 +135,19 @@ class IngestManualUseCase:
                     (time.perf_counter() - call_started) * 1000,
                 )
                 enriched.append(result_chunk)
+                if consecutive_unavailable >= max_consecutive_unavailable:
+                    logger.warning(
+                        "VISUAL_ENRICHMENT | action=aborted | reason=sustained_vlm_unavailable | "
+                        "consecutive=%d",
+                        consecutive_unavailable,
+                    )
+                    raise LLMInferenceError(
+                        "Ingesta bloqueada: el servicio de visión no está disponible de forma "
+                        "sostenida durante el enriquecimiento VLM. No se indexó un corpus "
+                        "parcialmente enriquecido."
+                    )
+            except LLMInferenceError:
+                raise
             except Exception:
                 skipped[VisualSkipReason.UNEXPECTED_ERROR.value] += 1
                 logger.warning(
@@ -326,7 +352,7 @@ class IngestManualUseCase:
 
         total_files = len(paths_to_process)
         if total_files:
-            max_workers = min(self._max_workers, total_files)
+            max_workers = min(self._effective_max_workers(), total_files)
             logger.info(
                 "INGEST_CONFIG | max_workers=%d (source=settings.ingest_max_workers)",
                 max_workers,
@@ -351,6 +377,10 @@ class IngestManualUseCase:
                             os.path.basename(path_res),
                             c_count,
                         )
+                    except LLMInferenceError:
+                        for pending in futures:
+                            pending.cancel()
+                        raise
                     except Exception:
                         with lock:
                             file_success[path_str] = False

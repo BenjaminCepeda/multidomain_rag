@@ -741,6 +741,94 @@ def test_ingestion_precheck_failure_blocks_before_extraction(tmp_path: Path) -> 
     assert extractor.calls == []
 
 
+def test_ingestion_caps_workers_to_one_when_vlm_enrichment_enabled(tmp_path: Path) -> None:
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake")
+    use_case = IngestManualUseCase(
+        extractor=StubExtractor([]),
+        repository=RecordingRepository(),
+        embedding=RecordingEmbedding(),
+        settings=Settings(
+            _env_file=None,
+            data_files_path=str(tmp_path / "data"),
+            ingest_max_workers=4,
+            ingest_vlm_enrichment_enabled=True,
+        ),
+        llm_engine=type(
+            "L", (), {"check_role_availability": staticmethod(lambda: _available_status())}
+        )(),  # type: ignore[arg-type]
+    )
+    assert use_case._effective_max_workers() == 1
+
+
+def test_ingestion_keeps_configured_workers_when_vlm_disabled(tmp_path: Path) -> None:
+    use_case = IngestManualUseCase(
+        extractor=StubExtractor([]),
+        repository=RecordingRepository(),
+        embedding=RecordingEmbedding(),
+        settings=Settings(
+            _env_file=None,
+            data_files_path=str(tmp_path / "data"),
+            ingest_max_workers=4,
+            ingest_vlm_enrichment_enabled=False,
+        ),
+    )
+    assert use_case._effective_max_workers() == 4
+
+
+def test_ingestion_aborts_on_sustained_vlm_unavailable_during_enrichment(tmp_path: Path) -> None:
+    from src.domain.exceptions.core_errors import LLMInferenceError
+
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake")
+
+    chunks = []
+    for i in range(4):
+        c = _vlm_visual(
+            i,
+            1,
+            visual_kind="table",
+            visual_degraded=True,
+            degradation_reason="visual_text_too_short_for_context",
+            image_paths=str(tmp_path / f"img{i}.png"),
+            surrounding_text_context="texto",
+            image_title="t",
+        )
+        (tmp_path / f"img{i}.png").write_bytes(b"fake")
+        chunks.append(c)
+
+    class AlwaysUnavailableLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def check_role_availability(self):
+            return _available_status()
+
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            self.calls += 1
+            raise LLMInferenceError("timeout")
+
+    llm = AlwaysUnavailableLLM()
+    repo = RecordingRepository()
+    settings = _vlm_settings(tmp_path)
+    use_case = IngestManualUseCase(
+        extractor=StubExtractor(chunks),
+        repository=repo,
+        embedding=RecordingEmbedding(),
+        settings=settings,
+        llm_engine=llm,  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(LLMInferenceError) as exc:
+        use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    # fail-fast: do not keep grinding all visuals, do not persist partial corpus
+    assert llm.calls < len(chunks)
+    msg = exc.value.message.lower()
+    assert "visión" in msg or "vision" in msg or "vlm" in msg or "sostenida" in msg
+    assert repo.upserted == []
+
+
 def test_ingestion_skips_role_precheck_when_vlm_disabled(tmp_path: Path) -> None:
     source = tmp_path / "manual.pdf"
     source.write_bytes(b"fake")

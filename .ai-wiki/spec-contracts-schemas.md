@@ -165,6 +165,8 @@ Puerto `ILLMEngine.check_role_availability()` (pasivo, sin inferencia ni cambio 
 
 Precondición de ingesta: cuando `ingest_vlm_enrichment_enabled=true`, `IngestManualUseCase` exige `all_available` antes de extracción/enriquecimiento/indexación. Falla con `LLMInferenceError` de mensaje explícito y seguro; nunca crea corpus parcialmente enriquecido por indisponibilidad de rol. Si la verificación previa falla por excepción, también bloquea (fail-fast). Con flag desactivado no ejecuta precheck.
 
+Guardia de integridad durante enriquecimiento: si el VLM habilitado queda indisponible de forma sostenida durante la ingesta (`vlm_unavailable`/`vlm_timeout`/`vision_unsupported` consecutivos), la ingesta aborta fail-fast con `LLMInferenceError` seguro antes de persistir; no se indexa corpus parcialmente enriquecido. Con VLM habilitado la contención efectiva se limita a 1 worker de ingesta para evitar inanición de cola sobre el semáforo de inferencia serial (32 GB).
+
 Presentación "Estado de servicio": muestra disponibilidad independiente por rol (`LM Studio (texto)` / `LM Studio (visión)`) usando solo la consulta pasiva. No publica endpoints, IDs de modelo, rutas ni códigos internos.
 
 Coherencia de tiempos: `llm_queue_timeout_seconds` debe ser >= `llm_vision_read_timeout_seconds` para evitar falsos `vlm_unavailable` por espera de cola bajo serialización de concurrencia=1 y exclusión mutua de 32 GB.

@@ -88,3 +88,17 @@ El Arquitecto fue consultado antes de continuar porque la brecha entra en tensi�
 5. Solo entonces, reevaluar el umbral 80% global vs. un umbral por capa `domain/application` (cambio de política requiere aprobación arquitectónica).
 
 Este nodo se actualizará en la rama que cierre D-01; la matriz [[.ai-wiki/00-spec-matrix]] debe reflejar el nuevo resultado en la misma iteración.
+
+## 7. Estado vigente (revisión v1.0.0, rama `fix/multimodal-vlm-wiring-query-policy`)
+
+Las secciones 2–6 documentan la línea base histórica. Estado tras la revisión de elegibilidad VLM:
+
+| Compuerta | Resultado | Evidencia |
+|---|---|---|
+| `uv run --no-sync ruff check .` | ✅ | `All checks passed!` |
+| `uv run --no-sync ruff format --check .` | ✅ | `98 files already formatted` |
+| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 52 source files` |
+| `uv run --no-sync python -m pytest -q` | ✅ | `227 passed, 6 warnings`, `TOTAL 3344 stmts / 557 miss`, cobertura **83.34% >= 80%** |
+| `just gate` | ✅ | `Gate estructural completo en verde.` |
+
+Cobertura nueva de la revisión: `src/domain/services/visual_enrichment_policy.py` (elegibilidad, artefacto canónico y taxonomía), `tests/unit/domain/test_visual_enrichment_policy.py` (RED), `tests/unit/application/test_ingest_manual.py` (RED/GREEN: omisión opaca, precedencia del derivado y resumen sin paths) y `tests/unit/domain/test_visual_enrichment.py` (sello de versión de política). Sin dependencias de Qdrant ni LM Studio reales.

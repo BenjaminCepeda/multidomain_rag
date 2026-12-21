@@ -1,15 +1,16 @@
-# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
+# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6 · [[spec-technical-debt]]
+# Contract: [[spec-contracts-schemas]] §10.7
 # src/application/use_cases/ingest_manual.py
 import logging
 import os
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 
 from src.application.dtos.ingestion_dtos import IngestionRequestDTO, IngestionResultDTO
 from src.domain.models.document import ManualChunk
-from src.domain.models.visual import VisualKind
 from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
@@ -19,11 +20,20 @@ from src.domain.services.visual_enrichment import (
     apply_visual_enrichment,
     enrich_visual_representation,
 )
+from src.domain.services.visual_enrichment_policy import (
+    VisualSkipReason,
+    plan_visual_enrichment,
+)
 from src.infrastructure.config.settings import Settings
 
 logger = logging.getLogger(__name__)
 
 MICRO_BATCH_SIZE = 250
+
+
+def _render_counts(counters: Counter[str]) -> str:
+    """Render closed reason codes in stable order without any raw metadata."""
+    return ",".join(f"{reason}:{count}" for reason, count in sorted(counters.items())) or "none"
 
 
 class IngestManualUseCase:
@@ -45,85 +55,95 @@ class IngestManualUseCase:
         self._llm_engine = llm_engine
 
     def _enrich_visual_chunks(self, chunks: list[ManualChunk]) -> list[ManualChunk]:
+        """Enrich eligible visual chunks using the pure domain policy.
+
+        Degradation and surrounding context are telemetry only: they never decide
+        whether the VLM is called. Eligibility is a single deterministic rule
+        owned by ``visual_enrichment_policy``.
+        """
         if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
             return chunks
-        structured = {VisualKind.TABLE.value, VisualKind.FORMULA.value, VisualKind.CHART.value}
-        analytic_unknown = {VisualKind.FIGURE.value, VisualKind.UNKNOWN.value}
-        skip_kinds = {VisualKind.DECORATIVE.value}
+
         enriched: list[ManualChunk] = []
         started = time.perf_counter()
-        counters = {"enriched": 0, "degraded": 0, "skipped": 0}
+        skipped: Counter[str] = Counter()
+        degrade_reasons: Counter[str] = Counter()
+        enriched_count = 0
+        degraded_count = 0
+        pre_degraded_count = 0
+        no_context_count = 0
+
         for chunk in chunks:
-            if not chunk.is_visual:
-                enriched.append(chunk)
-                continue
-            kind_raw = str(chunk.metadata.get("visual_kind", "")).strip().lower()
-            treatment = str(chunk.metadata.get("visual_treatment", "")).strip().lower()
-            degraded = bool(chunk.metadata.get("visual_degraded", False))
-            surrounding = str(chunk.metadata.get("surrounding_text_context", "")).strip()
-            image_path = str(chunk.metadata.get("image_path", "")).strip()
-            if (
-                kind_raw in skip_kinds
-                or treatment == "skip_decorative"
-                or kind_raw not in structured | analytic_unknown
-                or not image_path
-                or not os.path.exists(image_path)
-            ):
-                counters["skipped"] += 1
+            plan = plan_visual_enrichment(chunk)
+            if plan.pre_degraded:
+                pre_degraded_count += 1
+            if not plan.has_context:
+                no_context_count += 1
+
+            if not plan.eligible or plan.asset is None or plan.visual_kind is None:
+                reason = plan.skip_reason or VisualSkipReason.UNEXPECTED_ERROR
+                skipped[reason.value] += 1
                 enriched.append(chunk)
                 continue
 
-            needs_enrichment = degraded or (kind_raw in analytic_unknown and not surrounding)
-            if not needs_enrichment:
-                counters["skipped"] += 1
-                enriched.append(chunk)
-                continue
-
-            try:
-                visual_kind = VisualKind(kind_raw)
-            except ValueError:
-                counters["skipped"] += 1
+            asset_path = plan.asset.path
+            if not os.path.isfile(asset_path):
+                skipped[VisualSkipReason.ASSET_MISSING.value] += 1
                 enriched.append(chunk)
                 continue
 
             call_started = time.perf_counter()
             try:
-                rep = enrich_visual_representation(
+                representation = enrich_visual_representation(
                     llm_engine=self._llm_engine,
-                    image_path=image_path,
-                    visual_kind=visual_kind,
+                    image_path=asset_path,
+                    visual_kind=plan.visual_kind,
                     image_title=str(chunk.metadata.get("image_title", "")),
-                    context_window=surrounding,
+                    context_window=str(chunk.metadata.get("surrounding_text_context", "")),
                 )
-                result_chunk = apply_visual_enrichment(chunk, rep)
-                if bool(rep.get("degraded", False)):
-                    counters["degraded"] += 1
+                result_chunk = apply_visual_enrichment(chunk, representation)
+                degraded = bool(representation.get("degraded", False))
+                reason_code = (
+                    str(representation.get("degradation_reason") or "vlm_error")
+                    if degraded
+                    else "none"
+                )
+                if degraded:
+                    degraded_count += 1
+                    degrade_reasons[reason_code] += 1
                 else:
-                    counters["enriched"] += 1
+                    enriched_count += 1
                 logger.info(
                     "VISUAL_ENRICHMENT | kind=%s | action=%s | reason=%s | elapsed_ms=%.1f",
-                    kind_raw,
-                    "degraded" if bool(rep.get("degraded", False)) else "enriched",
-                    str(rep.get("degradation_reason") or "none"),
+                    plan.visual_kind.value,
+                    "degraded" if degraded else "enriched",
+                    reason_code,
                     (time.perf_counter() - call_started) * 1000,
                 )
                 enriched.append(result_chunk)
-            except Exception as exc:
-                counters["skipped"] += 1
+            except Exception:
+                skipped[VisualSkipReason.UNEXPECTED_ERROR.value] += 1
                 logger.warning(
-                    "VISUAL_ENRICHMENT | kind=%s | action=skipped | reason=%s | elapsed_ms=%.1f",
-                    kind_raw,
-                    type(exc).__name__,
+                    "VISUAL_ENRICHMENT | kind=%s | action=skipped | reason=unexpected_error | "
+                    "elapsed_ms=%.1f",
+                    plan.visual_kind.value,
                     (time.perf_counter() - call_started) * 1000,
                 )
                 enriched.append(chunk)
+
         logger.info(
-            "VISUAL_ENRICHMENT_SUMMARY | chunks=%d | enriched=%d | degraded=%d | "
-            "skipped=%d | elapsed_ms=%.1f",
+            "VISUAL_ENRICHMENT_SUMMARY | chunks=%d | eligible=%d | enriched=%d | "
+            "degraded=%d | omitted=%d | reasons=%s | degrade_reasons=%s | "
+            "pre_degraded=%d | no_context=%d | elapsed_ms=%.1f",
             len(chunks),
-            counters["enriched"],
-            counters["degraded"],
-            counters["skipped"],
+            enriched_count + degraded_count,
+            enriched_count,
+            degraded_count,
+            sum(skipped.values()),
+            _render_counts(skipped),
+            _render_counts(degrade_reasons),
+            pre_degraded_count,
+            no_context_count,
             (time.perf_counter() - started) * 1000,
         )
         return enriched

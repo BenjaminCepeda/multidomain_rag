@@ -429,3 +429,192 @@ def test_ingestion_skips_decorative_visual_even_with_vlm(tmp_path: Path) -> None
     result = use_case.execute(IngestionRequestDTO(file_paths=(source,)))
 
     assert result.chunks_indexed == 1
+
+
+def _vlm_visual(index: int, page: int, **metadata: object) -> ManualChunk:
+    base: dict[str, object] = {
+        "source": "manual.pdf",
+        "file_hash": "abc123",
+        "visual_degraded": False,
+        "degradation_reason": "",
+        "surrounding_text_context": "",
+        "image_title": "",
+    }
+    base.update(metadata)
+    return ManualChunk(
+        chunk_id=ChunkId.build(
+            document_id=DocumentId.from_source("manual.pdf"),
+            section=None,
+            page=page,
+            index=index,
+        ),
+        content=f"[IMAGEN] visual {index}",
+        page=page,
+        is_visual=True,
+        metadata=base,
+    )
+
+
+def _vlm_settings(tmp_path: Path) -> Settings:
+    return Settings(
+        _env_file=None,
+        data_files_path=str(tmp_path / "data"),
+        ingest_max_workers=1,
+        ingest_vlm_enrichment_enabled=True,
+    )
+
+
+def test_non_degraded_analytic_chunk_is_enriched_when_policy_is_enabled(tmp_path: Path) -> None:
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake")
+    image = tmp_path / "grafico.png"
+    image.write_bytes(b"png")
+
+    class RecordingLLM:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            self.calls.append(image_path)
+            return (
+                "QUE_MIDE: Temperatura\n"
+                "EJES_O_LEYENDA: X=tiempo, Y=temperatura\n"
+                "HALLAZGO: tendencia ascendente"
+            )
+
+    visual = _vlm_visual(
+        0,
+        4,
+        visual_kind="chart",
+        visual_treatment="structured_extract",
+        visual_degraded=False,
+        surrounding_text_context="El grafico describe la temperatura del reactor",
+        image_path=str(image),
+    )
+    llm = RecordingLLM()
+    use_case = IngestManualUseCase(
+        extractor=StubExtractor([visual]),
+        repository=RecordingRepository(),
+        embedding=RecordingEmbedding(),
+        settings=_vlm_settings(tmp_path),
+        llm_engine=llm,  # type: ignore[arg-type]
+    )
+
+    result = use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    assert result.chunks_indexed == 1
+    assert llm.calls == [str(image)]
+
+
+def test_canonical_vision_artifact_is_used_instead_of_original(tmp_path: Path) -> None:
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake")
+    original = tmp_path / "original.png"
+    original.write_bytes(b"png")
+    derivative = tmp_path / "vision.png"
+    derivative.write_bytes(b"png")
+
+    class RecordingLLM:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            self.calls.append(image_path)
+            return "QUE_MIDE: Caudal\nEJES_O_LEYENDA: X=tiempo\nHALLAZGO: estable"
+
+    visual = _vlm_visual(
+        0,
+        5,
+        visual_kind="figure",
+        visual_treatment="vlm_deep_analysis",
+        image_path=str(original),
+        vision_path=str(derivative),
+    )
+    llm = RecordingLLM()
+    use_case = IngestManualUseCase(
+        extractor=StubExtractor([visual]),
+        repository=RecordingRepository(),
+        embedding=RecordingEmbedding(),
+        settings=_vlm_settings(tmp_path),
+        llm_engine=llm,  # type: ignore[arg-type]
+    )
+
+    use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    assert llm.calls == [str(derivative)]
+
+
+def test_enrichment_summary_publishes_closed_reason_taxonomy_without_paths(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    from src.domain.exceptions.core_errors import LLMInferenceError
+    from src.domain.services.visual_enrichment import VLM_ENRICHMENT_POLICY_VERSION
+
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake")
+    table_image = tmp_path / "tabla.png"
+    table_image.write_bytes(b"png")
+    chart_image = tmp_path / "grafico.png"
+    chart_image.write_bytes(b"png")
+    secret_marker = "/ruta/sensible/no-existe-secreto.png"
+
+    class TaxonomyLLM:
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            if image_path.endswith("tabla.png"):
+                raise LLMInferenceError("detalle sensible del modelo")
+            return "QUE_MIDE: Caudal\nEJES_O_LEYENDA: X=tiempo\nHALLAZGO: estable"
+
+    chunks = [
+        _vlm_visual(
+            0,
+            1,
+            visual_kind="decorative",
+            visual_treatment="skip_decorative",
+            image_path=str(chart_image),
+        ),
+        _vlm_visual(
+            1,
+            2,
+            visual_kind="table",
+            visual_degraded=True,
+            vision_path=str(table_image),
+        ),
+        _vlm_visual(
+            2,
+            3,
+            visual_kind="chart",
+            vision_path=str(chart_image),
+        ),
+        _vlm_visual(
+            3,
+            4,
+            visual_kind="figure",
+            image_path=secret_marker,
+        ),
+    ]
+    caplog.set_level(logging.INFO)
+    use_case = IngestManualUseCase(
+        extractor=StubExtractor(chunks),
+        repository=RecordingRepository(),
+        embedding=RecordingEmbedding(),
+        settings=_vlm_settings(tmp_path),
+        llm_engine=TaxonomyLLM(),  # type: ignore[arg-type]
+    )
+
+    use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    summary = next(
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("VISUAL_ENRICHMENT_SUMMARY")
+    )
+    assert "enriched=1" in summary
+    assert "degraded=1" in summary
+    assert "omitted=2" in summary
+    assert "reasons=asset_missing:1,decorative:1" in summary
+    assert "degrade_reasons=vlm_unavailable:1" in summary
+    assert "pre_degraded=1" in summary
+    assert secret_marker not in caplog.text
+    assert "detalle sensible" not in caplog.text
+
+    assert VLM_ENRICHMENT_POLICY_VERSION == "1.1.0"

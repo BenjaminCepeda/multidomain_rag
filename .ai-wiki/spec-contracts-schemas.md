@@ -139,7 +139,7 @@ Regla: `DECORATIVE` => `treatment=SKIP_DECORATIVE`, no llamada VLM, no evidencia
 Campos de control implementados (Fase 3/4, metadata de chunk visual):
 - `visual_representation_type`, `visual_degraded` (bool), `degradation_reason` (código trazable), `visual_representation_source` (`local`/`vlm`).
 - Tabla: `table_markdown`; Fórmula: `latex`; Gráfico: `chart_what_it_measures`, `chart_axes_or_legend`, `chart_main_trend_or_finding`.
-- La ruta VLM (Fase 4) enriquece `table/formula/chart` degradados con `image_path` existente y, tras la corrección smoke 2026-21-12, también `figure/unknown` con tratamiento `VLM_DEEP_ANALYSIS` y contexto textual insuficiente; fallos producen degradación trazable sin romper ingesta.
+- La ruta VLM (Fase 4) enriquece chunks visuales analíticos elegibles con un artefacto canónico existente; fallos producen degradación trazable sin romper ingesta. La decisión de elegibilidad **no** depende de `visual_degraded` ni de `surrounding_text_context` (§10.7).
 - `Settings.ingest_vlm_enrichment_enabled` controla explícitamente el enriquecimiento VLM en ingesta (default `False`). `CompositionRoot` inyecta `llm_engine` en `IngestManualUseCase` solo cuando el flag está activo; el lifecycle de modelos existente conserva exclusión mutua 32 GB.
 
 ### 10.5 Puertos/servicios esperados (hexagonal)
@@ -152,6 +152,18 @@ Sin romper puertos actuales; extensión prevista:
 | `IVisualContextExtractor` (nuevo) | Construir ventana corta/cercana (título sección + caption/pie + párrafo previo inmediato) | Respeta trazabilidad y no inventa contexto |
 | `IVisionModelAdapter` o extensión de `ILLMEngine` | Interpretación visual estructurada por tipo (tabla/fórmula/gráfico) | Debe respetar exclusión mutua de modelo pesado y presupuestos de payload |
 | `IModelLifecycleManager` (infra/puerto) | Cargar/descargar/estado de modelos por rol | Garantiza no convivencia chat pesado + visión pesada; observabilidad de carga/descarga |
+
+### 10.7 Contrato congelado: elegibilidad y artefacto canónico VLM (v1.1.0)
+
+Servicio puro de dominio `src/domain/services/visual_enrichment_policy.py`, sin dependencias de transporte, sistema de archivos, MaaS ni infraestructura. `IngestManualUseCase` solo decide `flag && llm_engine` y consume el plan devuelto por el servicio.
+
+**Elegibilidad (independiente de degradación/contexto):** son elegibles `table`, `formula`, `chart`, `figure` y `unknown` cuando hay flag + motor y existe un artefacto canónico. `visual_degraded` y `surrounding_text_context` se registran como telemetría (`pre_degraded`, `no_context`) pero **nunca** activan ni bloquean la llamada VLM. Se excluyen `decorative`, `treatment=skip_decorative`, tipos no analíticos y chunks ya enriquecidos con la versión vigente (`already_current`).
+
+**Artefacto visual canónico (regla única, determinista):** precedencia `vision_path` → primer elemento de `vision_paths` → `image_path` → primer elemento de `image_paths`; se ignoran `thumb_path`/`thumb_paths` (solo previsualización). La extensión debe pertenecer al conjunto compartido `ALLOWED_VISUAL_ASSET_SUFFIXES`. El resolvedor lee únicamente metadatos del chunk: no infiere rutas de host ni construye rutas relativas a directorios de la estación. La existencia física se valida en la capa de aplicación con un código de omisión cerrado (`asset_missing`), sin exponer la ruta en logs.
+
+**Taxonomía cerrada (Zero-Log):** omisión = `not_visual`, `decorative`, `unsupported_kind`, `no_asset`, `thumbnail_only`, `already_current`, `asset_missing`, `unexpected_error`; degradación = `vision_unsupported`, `vlm_unavailable`, `vlm_error`, `vlm_empty_response`, `vlm_output_unparseable`, `formula_not_structured`, `chart_partially_unresolved`. `VISUAL_ENRICHMENT_SUMMARY` publica contadores agregados por motivo, nunca paths, prompts, respuestas ni contenido documental.
+
+**Idempotencia, reingesta y memoria:** `VLM_ENRICHMENT_POLICY_VERSION = "1.1.0"` se escribe en `visual_enrichment_policy_version` mediante `apply_visual_enrichment`. Un chunk con esa versión y `visual_representation_source=vlm` se omite (`already_current`). Cambiar el flag de `False` a `True`, cambiar la versión de política, el modelo de visión o la transformación de artefactos exige reingestar las fuentes para invalidar la representación previa; el índice Qdrant conserva el campo para auditar la versión. El grafo `maas` permanece aislado en el tenant `multidomian_rag`; la wiki y la bitácora no registran rutas ni secretos del entorno local.
 
 ### 10.6 Telemetría esperada (extensión Zero-Log)
 

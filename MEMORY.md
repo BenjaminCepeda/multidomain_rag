@@ -9,12 +9,12 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 | Campo | Valor |
 |---|---|
 | Rama de trabajo | `fix/multimodal-vlm-wiring-query-policy` (creada desde `develop`) |
-| Propósito de la rama | Corrección smoke 2026-12-21: wiring VLM en ingesta (CompositionRoot + flag explícito), enriquecimiento de figuras degradadas y escalado de evidencia visual en `buscar_manual` |
+| Propósito de la rama | Corrección smoke 2026-12-21 + revisión v1.0.0: wiring VLM, elegibilidad separada de degradación/contexto, artefacto canónico y taxonomía auditable de omisión/degradación |
 | Base de código | `develop` @ `36fc5cc` (merge PR #44, gobernanza base) |
 | Wiki | 9 nodos en `.ai-wiki/`; 50 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
 | Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado |
-| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ✅ (82.47%) |
-| Pruebas | 215/215 pasan (D-10 E2E + nuevos casos wiring/política visual); cobertura 82.47% >= 80% |
+| Compuertas | `ruff` ✅ · `format` ✅ · `mypy` ✅ · `pytest` ✅ (83.34%) · `just gate` ✅ |
+| Pruebas | 227/227 pasan (D-10 E2E + revisión de elegibilidad/artefacto/taxonomía); cobertura 83.34% >= 80% |
 | PR | Rama anterior mergeada (PR #46). PR de esta rama lo crea/fusiona el Arquitecto |
 
 ---
@@ -42,6 +42,8 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 | 2026-12-17 | Fase 3 multimodal en `feat/multimodal-phase3-structured-extraction` (TDD) | Representación estructurada determinista por tipo (tabla Markdown best-effort con PyMuPDF, fórmula LaTeX/variables desde contexto, gráfico síntesis estructurada) con degradación trazable (`degradation_reason`/`visual_degraded`); metadatos de representación en chunks; E2E integración ingesta→orquestación visual con dobles deterministas (sin Qdrant/LLM real); 7 pruebas nuevas; 198/198, 83.04% |
 | 2026-12-17 | Fase 4 multimodal en `feat/multimodal-phase4-vision-pixel-extraction` (TDD) | Default `llm_model_vision` actualizado a `qwen2.5-vl-7b-instruct` (oficial LM Studio, Q4_K_M, 6.04 GB, `n_ctx=8192`, concurrencia 1, Flash Attention ON) manteniendo exclusión mutua/budget 512 MB; ruta VLM de enriquecimiento pixel sobre contrato Fase 3 (`visual_enrichment` + wiring opcional en `IngestManualUseCase`) solo para `table/formula/chart` degradados con `image_path`; degradación trazable (`vlm_unavailable`/`vision_unsupported`/`vlm_output_unparseable`/`vlm_error`); visión usa `llm_vision_read_timeout_seconds` (45s) confirmado en adaptador; E2E D-10 con doble VLM determinista; 9 pruebas nuevas; 207/207, 82.24% |
 | 2026-12-21 | Corrección smoke multimodal en `fix/multimodal-vlm-wiring-query-policy` (TDD) | `Settings.ingest_vlm_enrichment_enabled` (default `False`) controla wiring de `llm_engine` en `CompositionRoot`; `IngestManualUseCase` enriquece también `figure/unknown` con tratamiento `VLM_DEEP_ANALYSIS` y contexto insuficiente, excluye decorativas y emite logs Zero-Log agregados (`VISUAL_ENRICHMENT`, `VISUAL_ENRICHMENT_SUMMARY`); `OrchestrateAgentUseCase` escala a evidencia visual en `buscar_manual` ante chunks visuales analíticos degradados sin activar imágenes en síntesis; `.ai-wiki`/`maas`/`README` sincronizados; 215/215, 82.47% |
+
+| 2026-12-21 | Revisión arquitectónica v1.0.0 en `fix/multimodal-vlm-wiring-query-policy` (RED→GREEN→REFACTOR) | Contrato congelado en [[.ai-wiki/spec-contracts-schemas]] §10.7 y [[.ai-wiki/spec-multimodal-flows]] §8.6: `visual_enrichment_policy.py` decide elegibilidad sin consultar `visual_degraded`/contexto; artefacto canónico `vision_path`→`vision_paths`→`image_path`→`image_paths` (miniaturas excluidas); taxonomía cerrada agregada en `VISUAL_ENRICHMENT_SUMMARY`; versión `1.1.0` como criterio de reingesta/invalidación; sufijos visuales unificados en dominio; 12 pruebas nuevas; 227/227, 83.34% |
 
 ## 3. Hallazgos del levantamiento
 

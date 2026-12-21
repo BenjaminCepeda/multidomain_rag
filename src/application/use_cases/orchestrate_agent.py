@@ -1,4 +1,5 @@
-# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
+# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6 · [[spec-technical-debt]]
+# Contract: [[spec-contracts-schemas]] §10.7
 # src/application/use_cases/orchestrate_agent.py
 import logging
 import math
@@ -16,6 +17,7 @@ from src.domain.exceptions.core_errors import DomainBaseError, UnsupportedVision
 from src.domain.models.document import ManualChunk
 from src.domain.models.embedding import EmbeddingVector
 from src.domain.models.telemetry import LLMCallMetrics, PhaseTimings, TurnTrace
+from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
@@ -27,7 +29,6 @@ from src.infrastructure.config.settings import Settings
 logger = logging.getLogger(__name__)
 
 ALLOWED_TOOLS = frozenset({"buscar_manual", "analizar_imagen", "responder_directo"})
-ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 
 VISUAL_INTENT_PAGE_CHUNKS = 3
 
@@ -824,7 +825,7 @@ class OrchestrateAgentUseCase:
     def _resolve_asset_path(raw_path: str, assets_dir: Path) -> Path | None:
         candidate = Path(raw_path)
         for path in (candidate, assets_dir / candidate.name):
-            if path.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
+            if path.suffix.lower() not in ALLOWED_VISUAL_ASSET_SUFFIXES:
                 continue
             try:
                 resolved = path.resolve()

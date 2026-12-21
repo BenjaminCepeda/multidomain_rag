@@ -1,10 +1,15 @@
-# Spec anchor: [[spec-contracts-schemas]] §10.3 · [[spec-multimodal-flows]] §8.2
+# Spec anchor: [[spec-contracts-schemas]] §10.3/§10.7 · [[spec-multimodal-flows]] §8.2/§8.6
 """Domain value objects for visual classification and treatment."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+
+# Single shared vocabulary for image artifacts accepted by vision paths and
+# visual evidence (SAD-03 §10.7). Infrastructure adapters import this constant
+# instead of duplicating the allow-list.
+ALLOWED_VISUAL_ASSET_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 
 
 class VisualKind(StrEnum):

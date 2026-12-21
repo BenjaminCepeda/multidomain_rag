@@ -40,3 +40,9 @@ def test_vlm_ingestion_enrichment_is_configurable() -> None:
     settings = Settings(_env_file=None, ingest_vlm_enrichment_enabled=True)
 
     assert settings.ingest_vlm_enrichment_enabled is True
+
+
+def test_visual_enrichment_policy_version_is_stable() -> None:
+    from src.domain.services.visual_enrichment import VLM_ENRICHMENT_POLICY_VERSION
+
+    assert VLM_ENRICHMENT_POLICY_VERSION == "1.1.0"

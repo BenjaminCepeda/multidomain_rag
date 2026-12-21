@@ -267,6 +267,9 @@ def test_ingestion_enriches_degraded_visual_with_vlm(tmp_path: Path) -> None:
         def __init__(self) -> None:
             self.calls: list[tuple[str, str | None]] = []
 
+        def check_role_availability(self):
+            return _available_status()
+
         def analyze_image(self, image_path: str, question: str | None = None) -> str:
             self.calls.append((image_path, question))
             return "| Param | Valor |\n| --- | --- |\n| V | 5V |"
@@ -331,6 +334,9 @@ def test_ingestion_enriches_degraded_analytic_figure_with_vlm(tmp_path: Path) ->
         def __init__(self) -> None:
             self.calls: list[tuple[str, str | None]] = []
 
+        def check_role_availability(self):
+            return _available_status()
+
         def analyze_image(self, image_path: str, question: str | None = None) -> str:
             self.calls.append((image_path, question))
             return "La diapositiva muestra la evolucion cronologica de NBS."
@@ -392,6 +398,9 @@ def test_ingestion_skips_decorative_visual_even_with_vlm(tmp_path: Path) -> None
     image_path.write_bytes(b"png")
 
     class FailIfCalledLLM:
+        def check_role_availability(self):
+            return _available_status()
+
         def analyze_image(self, image_path: str, question: str | None = None) -> str:
             raise AssertionError("VLM must not be called for decorative visuals")
 
@@ -455,6 +464,20 @@ def _vlm_visual(index: int, page: int, **metadata: object) -> ManualChunk:
     )
 
 
+def _available_status():
+    from src.domain.models.service_status import (
+        LLMServiceStatus,
+        RoleAvailability,
+        RoleAvailabilityReason,
+        ServiceRole,
+    )
+
+    return LLMServiceStatus(
+        text=RoleAvailability(ServiceRole.TEXT, True, RoleAvailabilityReason.OK),
+        vision=RoleAvailability(ServiceRole.VISION, True, RoleAvailabilityReason.OK),
+    )
+
+
 def _vlm_settings(tmp_path: Path) -> Settings:
     return Settings(
         _env_file=None,
@@ -473,6 +496,9 @@ def test_non_degraded_analytic_chunk_is_enriched_when_policy_is_enabled(tmp_path
     class RecordingLLM:
         def __init__(self) -> None:
             self.calls: list[str] = []
+
+        def check_role_availability(self):
+            return _available_status()
 
         def analyze_image(self, image_path: str, question: str | None = None) -> str:
             self.calls.append(image_path)
@@ -518,6 +544,9 @@ def test_canonical_vision_artifact_is_used_instead_of_original(tmp_path: Path) -
         def __init__(self) -> None:
             self.calls: list[str] = []
 
+        def check_role_availability(self):
+            return _available_status()
+
         def analyze_image(self, image_path: str, question: str | None = None) -> str:
             self.calls.append(image_path)
             return "QUE_MIDE: Caudal\nEJES_O_LEYENDA: X=tiempo\nHALLAZGO: estable"
@@ -559,6 +588,9 @@ def test_enrichment_summary_publishes_closed_reason_taxonomy_without_paths(
     secret_marker = "/ruta/sensible/no-existe-secreto.png"
 
     class TaxonomyLLM:
+        def check_role_availability(self):
+            return _available_status()
+
         def analyze_image(self, image_path: str, question: str | None = None) -> str:
             if image_path.endswith("tabla.png"):
                 raise LLMInferenceError("detalle sensible del modelo")
@@ -618,3 +650,125 @@ def test_enrichment_summary_publishes_closed_reason_taxonomy_without_paths(
     assert "detalle sensible" not in caplog.text
 
     assert VLM_ENRICHMENT_POLICY_VERSION == "1.1.0"
+
+
+def test_ingestion_fails_fast_when_vlm_roles_unavailable(tmp_path: Path) -> None:
+    from src.domain.exceptions.core_errors import LLMInferenceError
+    from src.domain.models.service_status import (
+        LLMServiceStatus,
+        RoleAvailability,
+        RoleAvailabilityReason,
+        ServiceRole,
+    )
+
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake")
+
+    class UnavailableVisionLLM:
+        def check_role_availability(self) -> LLMServiceStatus:
+            return LLMServiceStatus(
+                text=RoleAvailability(ServiceRole.TEXT, True, RoleAvailabilityReason.OK),
+                vision=RoleAvailability(
+                    ServiceRole.VISION, False, RoleAvailabilityReason.UNAVAILABLE
+                ),
+            )
+
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            raise AssertionError("must not enrich when precheck fails")
+
+    extractor = StubExtractor([])
+    repo = RecordingRepository()
+    embedding = RecordingEmbedding()
+    settings = Settings(
+        _env_file=None,
+        data_files_path=str(tmp_path / "data"),
+        ingest_max_workers=1,
+        ingest_vlm_enrichment_enabled=True,
+    )
+    use_case = IngestManualUseCase(
+        extractor=extractor,
+        repository=repo,
+        embedding=embedding,
+        settings=settings,
+        llm_engine=UnavailableVisionLLM(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(LLMInferenceError) as exc:
+        use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    msg = exc.value.message.lower()
+    assert "visión" in msg or "vision" in msg
+    assert "ingesta bloqueada" in msg
+    assert extractor.calls == []
+    assert repo.upserted == []
+
+
+def test_ingestion_precheck_failure_blocks_before_extraction(tmp_path: Path) -> None:
+    from src.domain.exceptions.core_errors import LLMInferenceError
+
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake")
+
+    class BrokenPrecheckLLM:
+        def check_role_availability(self) -> object:
+            raise RuntimeError("boom /internal/endpoint")
+
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            raise AssertionError("must not be called")
+
+    extractor = StubExtractor([])
+    use_case = IngestManualUseCase(
+        extractor=extractor,
+        repository=RecordingRepository(),
+        embedding=RecordingEmbedding(),
+        settings=Settings(
+            _env_file=None,
+            data_files_path=str(tmp_path / "data"),
+            ingest_max_workers=1,
+            ingest_vlm_enrichment_enabled=True,
+        ),
+        llm_engine=BrokenPrecheckLLM(),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(LLMInferenceError) as exc:
+        use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    msg = exc.value.message.lower()
+    assert "ingesta bloqueada" in msg
+    assert "no se pudo verificar" in msg or "disponibilidad" in msg
+    assert "/internal/endpoint" not in exc.value.message
+    assert "boom" not in exc.value.message.lower()
+    assert extractor.calls == []
+
+
+def test_ingestion_skips_role_precheck_when_vlm_disabled(tmp_path: Path) -> None:
+    source = tmp_path / "manual.pdf"
+    source.write_bytes(b"fake")
+
+    class ShouldNotBeCheckedLLM:
+        def check_role_availability(self) -> object:
+            raise AssertionError("precheck must not run when VLM enrichment is disabled")
+
+        def analyze_image(self, image_path: str, question: str | None = None) -> str:
+            raise AssertionError("must not be called")
+
+    visual = _chunk(0, "texto")
+    extractor = StubExtractor([visual])
+    repo = RecordingRepository()
+    use_case = IngestManualUseCase(
+        extractor=extractor,
+        repository=repo,
+        embedding=RecordingEmbedding(),
+        settings=Settings(
+            _env_file=None,
+            data_files_path=str(tmp_path / "data"),
+            ingest_max_workers=1,
+            ingest_vlm_enrichment_enabled=False,
+        ),
+        llm_engine=ShouldNotBeCheckedLLM(),  # type: ignore[arg-type]
+    )
+
+    result = use_case.execute(IngestionRequestDTO(file_paths=(source,)))
+
+    assert result.documents_processed == 1
+    assert result.chunks_indexed == 1

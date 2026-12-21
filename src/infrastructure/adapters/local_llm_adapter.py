@@ -25,6 +25,12 @@ from src.domain.exceptions.core_errors import (
     UnsupportedVisionModelError,
 )
 from src.domain.models.agent import OrchestratorDecision
+from src.domain.models.service_status import (
+    LLMServiceStatus,
+    RoleAvailability,
+    RoleAvailabilityReason,
+    ServiceRole,
+)
 from src.domain.models.telemetry import LLMCallMetrics
 from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.llm_engine import ILLMEngine
@@ -441,6 +447,84 @@ class LocalLLMAdapter(ILLMEngine):
 
     def health_check(self) -> bool:
         return self.check_health(force=True)
+
+    def check_role_availability(self) -> LLMServiceStatus:
+        """Passive role probe: one GET /models, no inference, no role switch."""
+        try:
+            response = self._session.get(f"{self._endpoint}/models", timeout=3)
+        except requests.exceptions.Timeout:
+            reason = RoleAvailabilityReason.TIMEOUT
+            return LLMServiceStatus(
+                text=RoleAvailability(ServiceRole.TEXT, False, reason),
+                vision=RoleAvailability(ServiceRole.VISION, False, reason),
+            )
+        except requests.exceptions.RequestException:
+            reason = RoleAvailabilityReason.UNAVAILABLE
+            return LLMServiceStatus(
+                text=RoleAvailability(ServiceRole.TEXT, False, reason),
+                vision=RoleAvailability(ServiceRole.VISION, False, reason),
+            )
+        except Exception:
+            reason = RoleAvailabilityReason.UNKNOWN
+            return LLMServiceStatus(
+                text=RoleAvailability(ServiceRole.TEXT, False, reason),
+                vision=RoleAvailability(ServiceRole.VISION, False, reason),
+            )
+
+        if int(response.status_code) != 200:
+            reason = RoleAvailabilityReason.HTTP_ERROR
+            return LLMServiceStatus(
+                text=RoleAvailability(ServiceRole.TEXT, False, reason),
+                vision=RoleAvailability(ServiceRole.VISION, False, reason),
+            )
+
+        try:
+            payload = response.json()
+        except Exception:
+            reason = RoleAvailabilityReason.INVALID_RESPONSE
+            return LLMServiceStatus(
+                text=RoleAvailability(ServiceRole.TEXT, False, reason),
+                vision=RoleAvailability(ServiceRole.VISION, False, reason),
+            )
+
+        model_ids = self._extract_model_ids(payload)
+        if model_ids is None:
+            reason = RoleAvailabilityReason.INVALID_RESPONSE
+            return LLMServiceStatus(
+                text=RoleAvailability(ServiceRole.TEXT, False, reason),
+                vision=RoleAvailability(ServiceRole.VISION, False, reason),
+            )
+
+        return LLMServiceStatus(
+            text=self._role_from_models(ServiceRole.TEXT, self._model_chat, model_ids),
+            vision=self._role_from_models(ServiceRole.VISION, self._model_vision, model_ids),
+        )
+
+    @staticmethod
+    def _extract_model_ids(payload: object) -> set[str] | None:
+        if not isinstance(payload, dict):
+            return None
+        data = payload.get("data")
+        if not isinstance(data, list):
+            return None
+        ids: set[str] = set()
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            model_id = item.get("id")
+            if isinstance(model_id, str) and model_id.strip():
+                ids.add(model_id.strip())
+        return ids
+
+    @staticmethod
+    def _role_from_models(
+        role: ServiceRole, configured_model: str, model_ids: set[str]
+    ) -> RoleAvailability:
+        # Model names stay internal; only role+closed reason are exposed.
+        configured = configured_model.strip()
+        if configured and configured in model_ids:
+            return RoleAvailability(role, True, RoleAvailabilityReason.OK)
+        return RoleAvailability(role, False, RoleAvailabilityReason.UNAVAILABLE)
 
     def _activate(self, role: str, model_name: str) -> AbstractContextManager[None]:
         lifecycle = getattr(self, "_lifecycle", None)

@@ -46,3 +46,9 @@ def test_visual_enrichment_policy_version_is_stable() -> None:
     from src.domain.services.visual_enrichment import VLM_ENRICHMENT_POLICY_VERSION
 
     assert VLM_ENRICHMENT_POLICY_VERSION == "1.1.0"
+
+
+def test_queue_timeout_is_coherent_with_vision_read_timeout() -> None:
+    settings = Settings(_env_file=None)
+
+    assert settings.llm_queue_timeout_seconds >= settings.llm_vision_read_timeout_seconds

@@ -16,12 +16,16 @@ class UIStatePresenter:
     def build_status(self) -> str:
         lines: list[str] = []
 
-        # LLM
+        # LLM roles (passive: no inference, no role switch, no provider traces)
         try:
-            llm_ok = self._ctx.llm.health_check()
-            lines.append(f"LM Studio: {'Disponible' if llm_ok else 'No disponible'}")
-        except Exception as exc:  # pragma: no cover - defensive
-            lines.append(f"LM Studio: Error ({exc})")
+            availability = self._ctx.llm.check_role_availability()
+            text_state = "Disponible" if availability.text.available else "No disponible"
+            vision_state = "Disponible" if availability.vision.available else "No disponible"
+            lines.append(f"LM Studio (texto): {text_state}")
+            lines.append(f"LM Studio (visión): {vision_state}")
+        except Exception:
+            lines.append("LM Studio (texto): No disponible")
+            lines.append("LM Studio (visión): No disponible")
 
         # Qdrant
         try:

@@ -27,7 +27,7 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 | Lint | `uv run --no-sync ruff check .` | ✅ `All checks passed!` |
 | Formato | `uv run --no-sync ruff format --check .` | ✅ `ruff format --check` en verde |
 | Tipado | `uv run --no-sync python -m mypy` | ✅ `Success` (mypy estricto) |
-| Pruebas + cobertura | `uv run --no-sync python -m pytest -q` | ✅ **227/227 pruebas pasan**, cobertura **83.34% >= 80%** (estado vigente tras revisión v1.0.0; ver [[.ai-wiki/spec-testing-quality]] §7) |
+| Pruebas + cobertura | `uv run --no-sync python -m pytest -q` | ✅ **238/238 pruebas pasan**, cobertura **83.21% >= 80%** (estado vigente cierre v1.0.0; ver [[.ai-wiki/spec-testing-quality]] §7) |
 
 Notas:
 - D-01 cerrada en `feat/test-coverage-80` (cobertura >=80%). Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
@@ -36,6 +36,7 @@ Notas:
 - Corrección smoke 2026-12-21 (SAD-03 §10.4/§10.5, SAD-04 §8.5): wiring explícito de `llm_engine` desde `CompositionRoot` bajo `ingest_vlm_enrichment_enabled`, enriquecimiento de figuras degradadas y escalado de evidencia visual en `buscar_manual` con dobles deterministas D-10.
 - Revisión v1.0.0 (SAD-03 §10.7, SAD-04 §8.6): contrato congelado de elegibilidad VLM independiente de degradación/contexto, artefacto canónico con precedencia derivado de visión → original, taxonomía cerrada de omisión/degradación, versión de política `1.1.0` para reingesta/invalidación y aislamiento MaaS. Ancla: `src/domain/services/visual_enrichment_policy.py`.
 - Estado de compuertas al cierre de la revisión: `ruff` ✅ · `format` ✅ (98 archivos) · `mypy` ✅ (52 archivos fuente) · `pytest` ✅ (227/227, 83.34%) · `just gate` ✅.
+- Cierre v1.0.0 (SAD-03 §10.8, SAD-04 §8.7, SAD-07): estado de servicio con disponibilidad independiente por rol (pasiva, sin inferencia/cambio de rol), preflight fail-fast de ingesta cuando VLM habilitado y roles no disponibles/precheck fallido, y coherencia `queue_timeout >= vision_read_timeout` bajo concurrencia efectiva 1. Anclas: `src/domain/models/service_status.py`, `src/presentation/ui_state_presenter.py`, `src/application/use_cases/ingest_manual.py`.
 
 ## 3. Regla de cambio
 

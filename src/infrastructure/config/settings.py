@@ -51,7 +51,9 @@ class Settings(BaseSettings):
     llm_vision_connect_timeout_seconds: float = Field(default=3.0, gt=0)
     llm_vision_read_timeout_seconds: float = Field(default=45.0, gt=0)
     llm_max_concurrency: int = Field(default=1, ge=1, le=16)
-    llm_queue_timeout_seconds: float = Field(default=30.0, gt=0)
+    # Must be >= vision read timeout to avoid queue-starvation degrading
+    # enrichment under serialized 32 GB model switching.
+    llm_queue_timeout_seconds: float = Field(default=60.0, gt=0)
     llm_health_cache_seconds: float = Field(default=30.0, ge=0)
 
     # --- Multimodal payload budget ---

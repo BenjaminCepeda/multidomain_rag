@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 
 from src.application.dtos.ingestion_dtos import IngestionRequestDTO, IngestionResultDTO
+from src.domain.exceptions.core_errors import LLMInferenceError
 from src.domain.models.document import ManualChunk
 from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.ports.embedding_service import IEmbeddingService
@@ -173,6 +174,40 @@ class IngestManualUseCase:
             )
             raise
 
+    def _assert_vlm_roles_available(self) -> None:
+        if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
+            return
+        try:
+            status = self._llm_engine.check_role_availability()
+        except Exception as exc:
+            logger.warning(
+                "INGEST_PREFLIGHT | action=blocked | reason=role_check_failed | error_type=%s",
+                type(exc).__name__,
+            )
+            raise LLMInferenceError(
+                "Ingesta bloqueada: no se pudo verificar la disponibilidad de los roles de "
+                "texto y visión requeridos para el enriquecimiento visual."
+            ) from exc
+
+        if not status.all_available:
+            unavailable: list[str] = []
+            if not status.text.available:
+                unavailable.append("texto")
+            if not status.vision.available:
+                unavailable.append("visión")
+            roles = " y ".join(unavailable) if unavailable else "texto y visión"
+            logger.warning(
+                "INGEST_PREFLIGHT | action=blocked | reason=roles_unavailable | "
+                "text=%s | vision=%s",
+                status.text.reason.value,
+                status.vision.reason.value,
+            )
+            raise LLMInferenceError(
+                "Ingesta bloqueada: "
+                f"rol(es) no disponible(s) ({roles}) para enriquecimiento VLM. "
+                "Verifica el servicio local de modelos antes de reintentar la ingesta."
+            )
+
     def execute(
         self,
         request: IngestionRequestDTO,
@@ -244,6 +279,8 @@ class IngestManualUseCase:
                 failed_files=tuple(sorted(set(failed_files))),
                 duration_seconds=time.perf_counter() - start_time,
             )
+
+        self._assert_vlm_roles_available()
 
         skipped_duplicates = 0
         paths_to_process: list[str] = []

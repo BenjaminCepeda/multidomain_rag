@@ -98,7 +98,7 @@ Las secciones 2–6 documentan la línea base histórica. Estado tras preflight 
 | `uv run --no-sync ruff check .` | ✅ | `All checks passed!` |
 | `uv run --no-sync ruff format --check .` | ✅ | `101 files already formatted` |
 | `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 53 source files` |
-| `uv run --no-sync python -m pytest -q` | ✅ | `238 passed, 6 warnings`, `TOTAL 3455 stmts / 580 miss`, cobertura **83.21% >= 80%** |
+| `uv run --no-sync python -m pytest -q` | ✅ | `241 passed, 6 warnings`, `TOTAL 3474 stmts / 576 miss`, cobertura **83.42% >= 80%** |
 | `just gate` | ✅ | `Gate estructural completo en verde.` |
 
-Cobertura nueva: `service_status` (contrato cerrado), `UIStatePresenter` (roles independientes sin fuga), preflight fail-fast de ingesta VLM, `LocalLLMAdapter.check_role_availability()` pasivo (sin inferencia/cambio de rol) y coherencia de timeout de cola. Sin Qdrant/LM Studio reales.
+Cobertura nueva: `service_status` (contrato cerrado), `UIStatePresenter` (roles independientes sin fuga), preflight fail-fast de ingesta VLM, abort por indisponibilidad VLM sostenida durante enriquecimiento (sin corpus parcial), cap de workers a 1 con VLM habilitado, `LocalLLMAdapter.check_role_availability()` pasivo y coherencia de timeout de cola. Sin Qdrant/LM Studio reales.

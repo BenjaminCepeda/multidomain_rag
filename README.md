@@ -108,8 +108,8 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Ítem | Estado |
 |---|---|
 | Compuertas `ruff`, `ruff format`, `mypy --strict` | ✅ En verde |
-| Pruebas | ✅ 238/238 casos pasan (unitarias + integración/E2E D-10) |
-| Cobertura | ✅ **83.21%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
+| Pruebas | ✅ 241/241 casos pasan (unitarias + integración/E2E D-10) |
+| Cobertura | ✅ **83.42%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
 | Pruebas de integración | ✅ E2E D-10 con dobles deterministas (sin Qdrant/LM Studio reales) |
 | CI | ❌ No hay workflows `.github/`; las compuertas se ejecutan localmente |
 | Políticas de ingesta / checkpointing | ❌ Declaradas en la SAD objetivo y en `Settings`, pero no implementadas |

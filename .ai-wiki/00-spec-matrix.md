@@ -37,6 +37,7 @@ Notas:
 - Revisión v1.0.0 (SAD-03 §10.7, SAD-04 §8.6): contrato congelado de elegibilidad VLM independiente de degradación/contexto, artefacto canónico con precedencia derivado de visión → original, taxonomía cerrada de omisión/degradación, versión de política `1.1.0` para reingesta/invalidación y aislamiento MaaS. Ancla: `src/domain/services/visual_enrichment_policy.py`.
 - Estado de compuertas al cierre de la revisión: `ruff` ✅ · `format` ✅ (98 archivos) · `mypy` ✅ (52 archivos fuente) · `pytest` ✅ (227/227, 83.34%) · `just gate` ✅.
 - Cierre v1.0.0 (SAD-03 §10.8, SAD-04 §8.7, SAD-07): estado de servicio con disponibilidad independiente por rol (pasiva, sin inferencia/cambio de rol), preflight fail-fast de ingesta cuando VLM habilitado y roles no disponibles/precheck fallido, y coherencia `queue_timeout >= vision_read_timeout` bajo concurrencia efectiva 1. Anclas: `src/domain/models/service_status.py`, `src/presentation/ui_state_presenter.py`, `src/application/use_cases/ingest_manual.py`.
+- Cierre v1.0.0 contención (SAD-03 §10.8, SAD-04 §8.7): abort fail-fast ante `vlm_unavailable`/`vlm_timeout`/`vision_unsupported` sostenidos durante enriquecimiento (sin corpus parcial) y cap de 1 worker de ingesta cuando VLM habilitado para evitar contención de cola sobre semáforo serial. Ancla: `IngestManualUseCase._enrich_visual_chunks`/`_effective_max_workers`.
 
 ## 3. Regla de cambio
 

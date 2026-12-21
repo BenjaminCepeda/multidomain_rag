@@ -89,16 +89,16 @@ El Arquitecto fue consultado antes de continuar porque la brecha entra en tensi�
 
 Este nodo se actualizará en la rama que cierre D-01; la matriz [[.ai-wiki/00-spec-matrix]] debe reflejar el nuevo resultado en la misma iteración.
 
-## 7. Estado vigente (revisión v1.0.0, rama `fix/multimodal-vlm-wiring-query-policy`)
+## 7. Estado vigente (cierre v1.0.0, rama `fix/service-status-role-precheck`)
 
-Las secciones 2–6 documentan la línea base histórica. Estado tras la revisión de elegibilidad VLM:
+Las secciones 2–6 documentan la línea base histórica. Estado tras preflight de roles y estado de servicio pasivo:
 
 | Compuerta | Resultado | Evidencia |
 |---|---|---|
 | `uv run --no-sync ruff check .` | ✅ | `All checks passed!` |
-| `uv run --no-sync ruff format --check .` | ✅ | `98 files already formatted` |
-| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 52 source files` |
-| `uv run --no-sync python -m pytest -q` | ✅ | `227 passed, 6 warnings`, `TOTAL 3344 stmts / 557 miss`, cobertura **83.34% >= 80%** |
+| `uv run --no-sync ruff format --check .` | ✅ | `101 files already formatted` |
+| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 53 source files` |
+| `uv run --no-sync python -m pytest -q` | ✅ | `238 passed, 6 warnings`, `TOTAL 3455 stmts / 580 miss`, cobertura **83.21% >= 80%** |
 | `just gate` | ✅ | `Gate estructural completo en verde.` |
 
-Cobertura nueva de la revisión: `src/domain/services/visual_enrichment_policy.py` (elegibilidad, artefacto canónico y taxonomía), `tests/unit/domain/test_visual_enrichment_policy.py` (RED), `tests/unit/application/test_ingest_manual.py` (RED/GREEN: omisión opaca, precedencia del derivado y resumen sin paths) y `tests/unit/domain/test_visual_enrichment.py` (sello de versión de política). Sin dependencias de Qdrant ni LM Studio reales.
+Cobertura nueva: `service_status` (contrato cerrado), `UIStatePresenter` (roles independientes sin fuga), preflight fail-fast de ingesta VLM, `LocalLLMAdapter.check_role_availability()` pasivo (sin inferencia/cambio de rol) y coherencia de timeout de cola. Sin Qdrant/LM Studio reales.

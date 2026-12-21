@@ -213,7 +213,11 @@ class UserInterfaceApplication:
 
         error = result_holder["error"]
         if error is not None:
-            yield f"Error durante la ingesta: {error!s}"
+            if isinstance(error, DomainBaseError):
+                yield f"Error durante la ingesta: {error.message}"
+            else:
+                logging.error("INGEST_UI | status=failed | error_type=%s", type(error).__name__)
+                yield "Error durante la ingesta: fallo interno controlado."
             return
 
         result = result_holder["result"]

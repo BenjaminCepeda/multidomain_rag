@@ -153,6 +153,22 @@ Sin romper puertos actuales; extensión prevista:
 | `IVisionModelAdapter` o extensión de `ILLMEngine` | Interpretación visual estructurada por tipo (tabla/fórmula/gráfico) | Debe respetar exclusión mutua de modelo pesado y presupuestos de payload |
 | `IModelLifecycleManager` (infra/puerto) | Cargar/descargar/estado de modelos por rol | Garantiza no convivencia chat pesado + visión pesada; observabilidad de carga/descarga |
 
+### 10.8 Contrato de disponibilidad de roles y precondición de ingesta VLM (v1.2.0)
+
+Modelos de dominio (`src/domain/models/service_status.py`), sin endpoints, rutas, secretos ni payloads del proveedor:
+- `ServiceRole`: `text | vision`.
+- `RoleAvailabilityReason` (cerrado): `ok | unavailable | timeout | http_error | invalid_response | unknown`.
+- `RoleAvailability(role, available, reason)`: invariante `available => ok`.
+- `LLMServiceStatus(text, vision)`: `all_available` solo cuando ambos roles están disponibles.
+
+Puerto `ILLMEngine.check_role_availability()` (pasivo, sin inferencia ni cambio de rol). Implementación por defecto conservadora: `unknown` no disponible. El adaptador local resuelve por una sola lectura `GET /models` y compara IDs configurados internamente; la comparación no se expone.
+
+Precondición de ingesta: cuando `ingest_vlm_enrichment_enabled=true`, `IngestManualUseCase` exige `all_available` antes de extracción/enriquecimiento/indexación. Falla con `LLMInferenceError` de mensaje explícito y seguro; nunca crea corpus parcialmente enriquecido por indisponibilidad de rol. Si la verificación previa falla por excepción, también bloquea (fail-fast). Con flag desactivado no ejecuta precheck.
+
+Presentación "Estado de servicio": muestra disponibilidad independiente por rol (`LM Studio (texto)` / `LM Studio (visión)`) usando solo la consulta pasiva. No publica endpoints, IDs de modelo, rutas ni códigos internos.
+
+Coherencia de tiempos: `llm_queue_timeout_seconds` debe ser >= `llm_vision_read_timeout_seconds` para evitar falsos `vlm_unavailable` por espera de cola bajo serialización de concurrencia=1 y exclusión mutua de 32 GB.
+
 ### 10.7 Contrato congelado: elegibilidad y artefacto canónico VLM (v1.1.0)
 
 Servicio puro de dominio `src/domain/services/visual_enrichment_policy.py`, sin dependencias de transporte, sistema de archivos, MaaS ni infraestructura. `IngestManualUseCase` solo decide `flag && llm_engine` y consume el plan devuelto por el servicio.

@@ -108,14 +108,15 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Ítem | Estado |
 |---|---|
 | Compuertas `ruff`, `ruff format`, `mypy --strict` | ✅ En verde |
-| Pruebas | ✅ 227/227 casos pasan (unitarias + integración/E2E D-10) |
-| Cobertura | ✅ **83.34%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
+| Pruebas | ✅ 238/238 casos pasan (unitarias + integración/E2E D-10) |
+| Cobertura | ✅ **83.21%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
 | Pruebas de integración | ✅ E2E D-10 con dobles deterministas (sin Qdrant/LM Studio reales) |
 | CI | ❌ No hay workflows `.github/`; las compuertas se ejecutan localmente |
 | Políticas de ingesta / checkpointing | ❌ Declaradas en la SAD objetivo y en `Settings`, pero no implementadas |
 | TTS / audio al orquestador | ❌ No implementado |
 | Wiki / grafo `maas` | ✅ 9 nodos sincronizados; 0 enlaces colgantes y 0 nodos aislados (los ciclos son consecuencia de los wikilinks bidireccionales) |
 | Enriquecimiento VLM en ingesta | ⚙️ Opt-in con `INGEST_VLM_ENRICHMENT_ENABLED=true` (default `False`); usa modelo de visión configurado y exclusión mutua 32 GB. Cambiar el flag, el modelo o la versión de política (`1.1.0`) exige reingestar las fuentes |
+| Estado de servicio / preflight VLM | ✅ UI muestra disponibilidad independiente de roles texto/visión (consulta pasiva). Con VLM habilitado, la ingesta se bloquea fail-fast si falta un rol o falla la verificación previa |
 
 La decisión registrada para esta rama fue **documentar la brecha de cobertura sin tocar código, pruebas ni umbrales**.
 

@@ -186,6 +186,19 @@ class FakeLLMWithVision(FakeLLM):
     def __init__(self) -> None:
         self.vision_calls: list[tuple[str, str | None]] = []
 
+    def check_role_availability(self):
+        from src.domain.models.service_status import (
+            LLMServiceStatus,
+            RoleAvailability,
+            RoleAvailabilityReason,
+            ServiceRole,
+        )
+
+        return LLMServiceStatus(
+            text=RoleAvailability(ServiceRole.TEXT, True, RoleAvailabilityReason.OK),
+            vision=RoleAvailability(ServiceRole.VISION, True, RoleAvailabilityReason.OK),
+        )
+
     def analyze_image(self, image_path: str, question: str | None = None) -> str:
         self.vision_calls.append((image_path, question))
         return "| Parametro | Valor |\n| --- | --- |\n| Voltaje | 5V |\n| Corriente | 1A |"

@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 
 from src.domain.models.agent import OrchestratorDecision
+from src.domain.models.service_status import LLMServiceStatus
 from src.domain.models.telemetry import LLMCallMetrics
 
 
@@ -47,3 +48,7 @@ class ILLMEngine(ABC):
     def consume_call_metrics(self) -> LLMCallMetrics | None:
         """Return and clear the metrics of the last call made by this thread."""
         return None
+
+    def check_role_availability(self) -> LLMServiceStatus:
+        """Return passive role availability without inference or role switches."""
+        return LLMServiceStatus.unknown()

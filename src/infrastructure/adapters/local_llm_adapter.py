@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
+# Contract: [[spec-contracts-schemas]] §10.7
 # src/infrastructure/adapters/local_llm_adapter.py
 import base64
 import io
@@ -25,6 +26,7 @@ from src.domain.exceptions.core_errors import (
 )
 from src.domain.models.agent import OrchestratorDecision
 from src.domain.models.telemetry import LLMCallMetrics
+from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.llm_engine import ILLMEngine
 from src.infrastructure.adapters.model_lifecycle import ModelLifecycleManager
 from src.infrastructure.config.settings import Settings
@@ -36,7 +38,6 @@ MULTIMODAL_REJECTED_STATUSES = frozenset({400, 422})
 TEXT_ONLY_RETRY_STATUSES = frozenset({400, 422})
 TEXT_ONLY_RETRY_DELAY_SECONDS = 0.75
 ROUTER_ALLOWED_TOOLS = frozenset({"buscar_manual", "analizar_imagen", "responder_directo"})
-ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 
 _ROUTER_RESPONSE_FORMAT: dict[str, object] = {
     "type": "json_schema",
@@ -619,7 +620,7 @@ class LocalLLMAdapter(ILLMEngine):
             return None
         try:
             candidate = Path(raw_path)
-            if candidate.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
+            if candidate.suffix.lower() not in ALLOWED_VISUAL_ASSET_SUFFIXES:
                 return None
             resolved = candidate.resolve(strict=True)
         except (OSError, RuntimeError):

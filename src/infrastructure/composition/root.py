@@ -48,6 +48,7 @@ class CompositionRoot:
             repository=vector_repo,
             embedding=embedding,
             settings=self.settings,
+            llm_engine=llm if self.settings.ingest_vlm_enrichment_enabled else None,
         )
         orchestrate_uc = OrchestrateAgentUseCase(
             llm_engine=llm,

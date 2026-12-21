@@ -1,4 +1,5 @@
-# Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
+# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6 · [[spec-technical-debt]]
+# Contract: [[spec-contracts-schemas]] §10.7
 # src/application/use_cases/orchestrate_agent.py
 import logging
 import math
@@ -16,6 +17,7 @@ from src.domain.exceptions.core_errors import DomainBaseError, UnsupportedVision
 from src.domain.models.document import ManualChunk
 from src.domain.models.embedding import EmbeddingVector
 from src.domain.models.telemetry import LLMCallMetrics, PhaseTimings, TurnTrace
+from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
@@ -27,7 +29,6 @@ from src.infrastructure.config.settings import Settings
 logger = logging.getLogger(__name__)
 
 ALLOWED_TOOLS = frozenset({"buscar_manual", "analizar_imagen", "responder_directo"})
-ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"})
 
 VISUAL_INTENT_PAGE_CHUNKS = 3
 
@@ -186,6 +187,21 @@ class OrchestrateAgentUseCase:
                         evidence_start = time.perf_counter()
                         visual_evidence = self._collect_visual_evidence(query_vector, candidates)
                         evidence_seconds = time.perf_counter() - evidence_start
+                    elif self._needs_visual_evidence(chunks):
+                        # Degraded/low-density analytic visuals are not fully
+                        # represented by their text chunk: keep synthesis text
+                        # only, but surface the original figure as traceable
+                        # evidence for the UI/VLM evidence path.
+                        current_phase = "evidence"
+                        evidence_start = time.perf_counter()
+                        visual_evidence = self._collect_visual_evidence(query_vector, candidates)
+                        evidence_seconds = time.perf_counter() - evidence_start
+                        logger.info(
+                            "VISUAL_EVIDENCE | turn_id=%s | reason=visual_chunk_needs_evidence | "
+                            "selected=%d",
+                            turn_id,
+                            len(visual_evidence),
+                        )
                     else:
                         # Text-only policy: a conceptual search must not attach
                         # figures even when their similarity crosses a global
@@ -636,6 +652,31 @@ class OrchestrateAgentUseCase:
             surrounding_text_context=surrounding,
         )
 
+    @staticmethod
+    def _needs_visual_evidence(chunks: Sequence[ManualChunk]) -> bool:
+        """Detect retrieved analytic visuals whose text chunk is insufficient.
+
+        Decorative visuals and chunks without an image path never trigger the
+        evidence path. This is intentionally conservative: plain conceptual
+        searches keep the existing text-only policy.
+        """
+        for chunk in chunks:
+            if not chunk.is_visual:
+                continue
+            kind = str(chunk.metadata.get("visual_kind", "")).strip().lower()
+            treatment = str(chunk.metadata.get("visual_treatment", "")).strip().lower()
+            if kind == "decorative" or treatment == "skip_decorative":
+                continue
+            if not chunk.metadata.get("image_path") and not chunk.metadata.get("image_paths"):
+                continue
+            if not bool(chunk.metadata.get("visual_degraded", False)):
+                continue
+            kind = str(chunk.metadata.get("visual_kind", "")).strip().lower()
+            if kind not in {"table", "formula", "chart", "figure", "unknown"}:
+                continue
+            return True
+        return False
+
     def _collect_visual_evidence(
         self,
         query_vector: EmbeddingVector,
@@ -784,7 +825,7 @@ class OrchestrateAgentUseCase:
     def _resolve_asset_path(raw_path: str, assets_dir: Path) -> Path | None:
         candidate = Path(raw_path)
         for path in (candidate, assets_dir / candidate.name):
-            if path.suffix.lower() not in ALLOWED_IMAGE_SUFFIXES:
+            if path.suffix.lower() not in ALLOWED_VISUAL_ASSET_SUFFIXES:
                 continue
             try:
                 resolved = path.resolve()

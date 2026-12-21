@@ -27,12 +27,15 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 | Lint | `uv run --no-sync ruff check .` | ✅ `All checks passed!` |
 | Formato | `uv run --no-sync ruff format --check .` | ✅ `ruff format --check` en verde |
 | Tipado | `uv run --no-sync python -m mypy` | ✅ `Success` (mypy estricto) |
-| Pruebas + cobertura | `uv run --no-sync python -m pytest` | ✅ **198/198 pruebas pasan**, cobertura **83.04% >= 80%** (línea base post Fase 3; Fase 4 en curso) |
+| Pruebas + cobertura | `uv run --no-sync python -m pytest -q` | ✅ **227/227 pruebas pasan**, cobertura **83.34% >= 80%** (estado vigente tras revisión v1.0.0; ver [[.ai-wiki/spec-testing-quality]] §7) |
 
 Notas:
 - D-01 cerrada en `feat/test-coverage-80` (cobertura >=80%). Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
-- Fases 1–3 implementadas y mergeadas: contexto visual corto/cercano (Fase 1), clasificación conservadora + ciclo de vida/exclusión mutua (Fase 2), representación estructurada determinista por tipo con degradación trazable + E2E D-10 con dobles (Fase 3).
+- Fases 1–4 implementadas y mergeadas: contexto visual corto/cercano (Fase 1), clasificación conservadora + ciclo de vida/exclusión mutua (Fase 2), representación estructurada determinista por tipo con degradación trazable + E2E D-10 con dobles (Fase 3), ruta VLM desde píxeles (Fase 4).
 - Modelo oficial de visión (confirmado): `qwen2.5-vl-7b-instruct` (`Qwen2.5 VL 7B Instruct - Q4_K_M`, `n_ctx=8192`, concurrencia 1, Flash Attention ON) en `.env` como `LLM_MODEL_VISION`; chat `qwen3-14b`; exclusión mutua manual/presupuesto 32 GB WSL. Fase 4 integra ruta VLM sobre contrato Fase 3 con degradación trazable.
+- Corrección smoke 2026-12-21 (SAD-03 §10.4/§10.5, SAD-04 §8.5): wiring explícito de `llm_engine` desde `CompositionRoot` bajo `ingest_vlm_enrichment_enabled`, enriquecimiento de figuras degradadas y escalado de evidencia visual en `buscar_manual` con dobles deterministas D-10.
+- Revisión v1.0.0 (SAD-03 §10.7, SAD-04 §8.6): contrato congelado de elegibilidad VLM independiente de degradación/contexto, artefacto canónico con precedencia derivado de visión → original, taxonomía cerrada de omisión/degradación, versión de política `1.1.0` para reingesta/invalidación y aislamiento MaaS. Ancla: `src/domain/services/visual_enrichment_policy.py`.
+- Estado de compuertas al cierre de la revisión: `ruff` ✅ · `format` ✅ (98 archivos) · `mypy` ✅ (52 archivos fuente) · `pytest` ✅ (227/227, 83.34%) · `just gate` ✅.
 
 ## 3. Regla de cambio
 

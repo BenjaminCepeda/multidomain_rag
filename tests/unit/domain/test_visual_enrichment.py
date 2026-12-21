@@ -163,5 +163,6 @@ def test_apply_visual_enrichment_updates_metadata_and_content() -> None:
     assert enriched.metadata["visual_degraded"] is False
     assert enriched.metadata["degradation_reason"] == ""
     assert enriched.metadata["visual_representation_source"] == "vlm"
+    assert enriched.metadata["visual_enrichment_policy_version"] == "1.1.0"
     assert "| 1 | 2 |" in enriched.metadata["table_markdown"]
     assert "Tabla (estructura VLM)" in enriched.content

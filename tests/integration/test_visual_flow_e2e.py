@@ -213,6 +213,7 @@ def test_visual_flow_vlm_enriches_degraded_table(tmp_path: Path) -> None:
         raw_files_path="raw",
         extracted_images_path="extracted_images",
         ingest_max_workers=1,
+        ingest_vlm_enrichment_enabled=True,
     )
     embedding = KeywordEmbedding("parametros")
     repo = InMemoryVectorRepository()

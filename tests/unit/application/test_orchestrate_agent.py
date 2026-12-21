@@ -893,3 +893,53 @@ def test_decorative_visual_chunks_are_excluded_from_evidence(tmp_path: Path) -> 
     result = use_case.execute(InboundPayloadDTO(user_input="muestrame el logo"))
 
     assert result.visual_evidence == ()
+
+
+def test_manual_search_escalates_visual_evidence_when_visual_chunk_degraded(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = _settings(tmp_path)
+    settings.extracted_images_dir.mkdir(parents=True)
+    image = settings.extracted_images_dir / "diagram.png"
+    image.write_bytes(b"png")
+    chunk = ManualChunk(
+        chunk_id=ChunkId("visual-degraded"),
+        content="[IMAGEN] diagrama",
+        page=6,
+        is_visual=True,
+        metadata={
+            "image_path": str(image),
+            "image_title": "CAS",
+            "document_title": "Manual",
+            "page_number": 6,
+            "visual_kind": "chart",
+            "visual_degraded": True,
+            "degradation_reason": "chart_data_not_structured",
+            "surrounding_text_context": "",
+        },
+    )
+    llm = StubLLM()
+    use_case = _use_case(settings, [chunk], llm=llm)
+
+    caplog.set_level(logging.INFO)
+    result = use_case.execute(InboundPayloadDTO(user_input="explica el CAS pagina 6"))
+
+    assert result.used_tool == "buscar_manual"
+    assert llm.last_attach_images is False
+    assert len(result.visual_evidence) == 1
+    assert "text_only_policy" not in caplog.text
+
+
+def test_manual_search_keeps_text_only_policy_for_plain_text(tmp_path: Path) -> None:
+    settings = _settings(tmp_path)
+    chunk = ManualChunk(
+        chunk_id=ChunkId("plain"),
+        content="Contenido puramente textual del manual.",
+        page=1,
+    )
+    use_case = _use_case(settings, [chunk])
+
+    result = use_case.execute(InboundPayloadDTO(user_input="explica el proceso"))
+
+    assert result.used_tool == "buscar_manual"
+    assert result.visual_evidence == ()

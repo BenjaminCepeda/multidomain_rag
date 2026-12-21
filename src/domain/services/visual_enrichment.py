@@ -1,4 +1,4 @@
-# Spec anchor: [[spec-contracts-schemas]] §10.4 · [[spec-multimodal-flows]] §8.2
+# Spec anchor: [[spec-contracts-schemas]] §10.4/§10.7 · [[spec-multimodal-flows]] §8.2/§8.6
 """VLM-based visual enrichment over the Fase 3 structured-representation contract.
 
 This service uses the LLM vision port to extract structured meaning from pixels.
@@ -13,6 +13,7 @@ from typing import Any, Protocol
 from src.domain.exceptions.core_errors import LLMInferenceError, UnsupportedVisionModelError
 from src.domain.models.document import ManualChunk
 from src.domain.models.visual import VisualKind
+from src.domain.services.visual_enrichment_policy import VLM_ENRICHMENT_POLICY_VERSION
 
 
 class _VisionEngine(Protocol):
@@ -197,6 +198,7 @@ def apply_visual_enrichment(chunk: ManualChunk, representation: dict[str, Any]) 
     metadata["visual_degraded"] = degraded
     metadata["degradation_reason"] = reason
     metadata["visual_representation_source"] = source
+    metadata["visual_enrichment_policy_version"] = VLM_ENRICHMENT_POLICY_VERSION
 
     content = chunk.content
     if rep_type == "table":
@@ -243,6 +245,11 @@ def apply_visual_enrichment(chunk: ManualChunk, representation: dict[str, Any]) 
                 "\nGrafico (sintesis estructurada VLM): "
                 f"que_mide={measures}; ejes_leyenda={axes}; hallazgo={finding}"
             )
+    else:
+        description = str(representation.get("description") or "").strip()
+        if description and not degraded:
+            metadata["visual_description"] = description[:500]
+            content += "\nDescripcion VLM: " + description[:500]
 
     return ManualChunk(
         chunk_id=chunk.chunk_id,

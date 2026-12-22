@@ -71,6 +71,11 @@ class LLMCallMetrics:
     total_seconds: float = 0.0
     connect_seconds: float = 0.0
     queue_wait_seconds: float = 0.0
+    # Sub-spans of a serialized model call. Queue wait, role activation
+    # (mutual-exclusion wait plus switch/release) and HTTP transport are
+    # additive and never exceed ``total_seconds``.
+    role_activation_seconds: float = 0.0
+    transport_seconds: float = 0.0
     ttfb_seconds: float = 0.0
     image_prep_seconds: float = 0.0
     images_attached: int = 0

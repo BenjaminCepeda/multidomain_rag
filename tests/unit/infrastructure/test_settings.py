@@ -17,7 +17,9 @@ def test_settings_defaults() -> None:
     assert s.llm_router_read_timeout_seconds == 10.0
     assert 8.0 <= s.llm_router_read_timeout_seconds <= 10.0
     assert s.llm_generation_read_timeout_seconds == 120.0
-    assert s.llm_vision_read_timeout_seconds == 45.0
+    assert s.llm_vision_read_timeout_seconds == 120.0
+    assert s.llm_queue_timeout_seconds == 120.0
+    assert s.llm_timeout_seconds == 300
     assert s.llm_max_concurrency == 1
     assert s.vision_max_images_per_turn == 3
     assert s.vision_max_long_edge_px == 1600
@@ -70,3 +72,44 @@ def test_settings_env_override(monkeypatch) -> None:
     s = Settings(_env_file=None)
     assert s.llm_model_chat == "test-model"
     assert s.embedding_vector_dim == 512
+
+
+def test_operative_timeout_block_is_accepted() -> None:
+    """The validated local block (vision 120 s, queue 120 s, text 300 s) is coherent."""
+    settings = Settings(
+        _env_file=None,
+        llm_vision_connect_timeout_seconds=6.0,
+        llm_vision_read_timeout_seconds=120.0,
+        llm_queue_timeout_seconds=120.0,
+        llm_timeout_seconds=300,
+    )
+
+    assert settings.llm_vision_read_timeout_seconds == 120.0
+    assert settings.llm_queue_timeout_seconds == 120.0
+    assert settings.llm_timeout_seconds == 300
+
+
+def test_generation_read_timeout_falls_back_to_legacy_global() -> None:
+    """Without an explicit dedicated budget, the legacy global remains effective."""
+    settings = Settings(_env_file=None, llm_timeout_seconds=300)
+
+    assert settings.effective_generation_read_timeout_seconds == 300.0
+
+
+def test_generation_read_timeout_prefers_explicit_dedicated_budget() -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_generation_read_timeout_seconds=90.0,
+        llm_timeout_seconds=300,
+    )
+
+    assert settings.effective_generation_read_timeout_seconds == 90.0
+
+
+def test_queue_timeout_below_vision_read_timeout_is_rejected() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            llm_vision_read_timeout_seconds=120.0,
+            llm_queue_timeout_seconds=30.0,
+        )

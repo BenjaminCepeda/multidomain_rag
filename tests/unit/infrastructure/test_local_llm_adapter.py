@@ -716,3 +716,98 @@ def test_text_only_generation_prompt_forbids_the_generic_archive_placeholder(
     assert "[Archivo, Pág]" not in system_prompt
     assert "[Archivo, Pág]" not in user_prompt
     assert "FUENTE y PAGINA" in user_prompt
+
+
+def test_analyze_image_metrics_split_queue_role_and_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    image = tmp_path / "diagram.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"payload")
+    adapter = _adapter()
+
+    def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+        time.sleep(0.01)
+        return _FakeResponse(content="diagrama")
+
+    monkeypatch.setattr(adapter, "_session", type("S", (), {"post": staticmethod(fake_post)})())
+
+    assert adapter.analyze_image(str(image)) == "diagrama"
+    metrics = adapter.consume_call_metrics()
+    assert metrics is not None
+    assert metrics.queue_wait_seconds >= 0.0
+    assert metrics.role_activation_seconds >= 0.0
+    assert metrics.transport_seconds >= 0.008
+    assert (
+        metrics.queue_wait_seconds + metrics.role_activation_seconds + metrics.transport_seconds
+        <= metrics.total_seconds
+    )
+
+
+def test_analyze_image_metrics_include_role_activation_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+    from contextlib import contextmanager
+
+    image = tmp_path / "diagram.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"payload")
+
+    class SlowLifecycle:
+        @contextmanager
+        def activate(self, role: str, model_name: str):
+            time.sleep(0.01)
+            yield
+
+    adapter = LocalLLMAdapter(
+        endpoint="http://llm.test/v1",
+        model_chat="test-model",
+        timeout=5,
+        lifecycle_manager=SlowLifecycle(),  # type: ignore[arg-type]
+    )
+
+    def fake_post(url: str, **kwargs: Any) -> _FakeResponse:
+        return _FakeResponse(content="diagrama")
+
+    monkeypatch.setattr(adapter, "_session", type("S", (), {"post": staticmethod(fake_post)})())
+
+    assert adapter.analyze_image(str(image)) == "diagrama"
+    metrics = adapter.consume_call_metrics()
+    assert metrics is not None
+    assert metrics.role_activation_seconds >= 0.008
+
+
+def test_analyze_image_queue_timeout_is_classified_and_timed(tmp_path: Path) -> None:
+    image = tmp_path / "diagram.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n" + b"payload")
+    adapter = _adapter()
+    adapter._queue_timeout = 0.01
+    assert adapter._semaphore.acquire(timeout=0)
+    try:
+        with pytest.raises(LLMInferenceError):
+            adapter.analyze_image(str(image))
+    finally:
+        adapter._semaphore.release()
+
+    metrics = adapter.consume_call_metrics()
+    assert metrics is not None
+    assert metrics.operation == "vision"
+    assert metrics.status == "queue_timeout"
+    assert metrics.queue_wait_seconds >= 0.005
+
+
+def test_generation_read_timeout_keeps_legacy_global_when_dedicated_not_set() -> None:
+    settings = Settings(_env_file=None, llm_timeout_seconds=300)
+    adapter = LocalLLMAdapter(settings=settings)
+    assert adapter._generation_read_timeout == 300.0
+
+
+def test_generation_read_timeout_uses_explicit_dedicated_budget() -> None:
+    settings = Settings(
+        _env_file=None,
+        llm_timeout_seconds=300,
+        llm_generation_read_timeout_seconds=90.0,
+    )
+    adapter = LocalLLMAdapter(settings=settings)
+    assert adapter._generation_read_timeout == 90.0

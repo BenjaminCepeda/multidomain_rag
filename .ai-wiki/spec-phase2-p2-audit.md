@@ -83,3 +83,59 @@ P2 colapsa las 5 repeticiones antes de abrir turnos de inferencia y respalda la 
 | `maas sync .ai-wiki` / `maas check` | ✅ | 12 nodos sincronizados; 0 colgantes y 0 aislados (ciclos intencionales por wikilinks bidireccionales) |
 
 Cobertura añadida en P2: `VisualEnrichmentAdmission` (unicidad por ventana/tenant, `policy_override`, checkpoints inmutables, `plan_artifact_cleanup` con `exclude` y protección de raíz/symlinks), recalibración del pacer (`baseline=insufficient|ready`, `abrupt_engine_drop` sin contaminar promedio, tendencia 33→43 s, tolerancia a jitter < 3 s), telemetría P2 y orquestación de `IngestManualUseCase` (colapso de duplicados antes de inferir, `VISUAL_ENRICHMENT_DIAG` sin rutas, aborto `scope=batch` con checkpoints previos, limpieza protegida y `baseline` al cierre). Suite completa sin Qdrant/LM Studio reales.
+
+## 5. Adenda P2.1 (hotfix quirúrgico) · Observabilidad de concurrencia/transporte y coherencia de presupuestos
+
+Estado: **Cerrada**. Rama `fix/p2-1-observability-transport-config` desde `develop` @ `bcd03c1` (P2 mergeado, PR #59). Alcance estrictamente P2.1: no reabre P2 ni rediseña ventanas, persistencia durable ni el desacoplamiento base de P3.A/P3.B. Evidencia empírica de referencia (30 págs., `.env` vigente): `chunks=95`, `eligible=71`, `reused=31`, `inferred=40`, `degraded=0`, `windows_committed=1`, `checkpoints=1`, `accounting=square`, `total_s=1769.535`, picos VLM `108262.6 ms` (media ~43.8 s), `cooldown_events=5`, `cooldown_budget_exhausted=11`.
+
+### 5.1 Hallazgos de auditoría (divergencias frente a lo asumido en la orden)
+
+1. **Concurrencia mal atribuida:** `IngestManualUseCase._effective_max_workers()` devuelve `1` cuando hay motor VLM y `ingest_vlm_enrichment_enabled`, pero `INGEST_CONFIG` registraba `max_workers=1 (source=settings.ingest_max_workers)` aun con `INGEST_MAX_WORKERS=2` en `.env`. El origen real es el guardrail de serialización VLM; el valor configurado no aparecía. El cálculo se repetía por ventana sin trazabilidad.
+2. **Puntos de espera sin desglose:** `LocalLLMAdapter._acquire_slot()` ya medía la espera en cola y la publicaba en `LLMCallMetrics.queue_wait_seconds`, pero la ingesta la descartaba. La activación/cambio de rol (exclusión mutua + hook de liberación) y la petición HTTP/transporte VLM quedaban diluidas en `total_seconds`. `_commit_window` no medía la consolidación del checkpoint (embed + upsert + emisión).
+3. **Presupuestos incoherentes con el bloque vigente:** `Settings` mantiene defaults `llm_vision_read_timeout_seconds=45.0`, `llm_queue_timeout_seconds=60.0` y `llm_timeout_seconds=180`, mientras la operación validada usa `120.0 s` (visión), `120.0 s` (cola) y `300 s` (texto/generación). Además, `llm_generation_read_timeout_seconds` existe pero el adaptador no lo cablea: la lectura de generación usa `llm_timeout_seconds`, confundiendo el presupuesto dedicado con el legado global.
+4. **Semántica de `windows_committed` / `checkpoints`:** ambos contadores incrementan solo por ventana limpia consolidada (1 checkpoint por ventana). Ante aborto, la ventana activa y las posteriores no se persisten; los checkpoints previos permanecen y los derivados no confirmados se limpian. Una ventana degradada entra en cuarentena sin consolidarse. Si un micro-lote de `_commit_window` falla, el checkpoint se emite con `chunks_persisted < window_chunks` (persistencia parcial silenciosa) — se hace visible con `requested=` y queda como pendiente de P3, sin cambiar la semántica en P2.1.
+5. **`cooldown_budget_exhausted`:** se contabiliza por evento con duración 0 y sin entrar en `cooldown_reasons`; agotado el presupuesto (`budget_ms=60000`) no hay espera adaptativa y la única contención restante es la serialización VLM (semáforo 1 + exclusión mutua). Es un límite de escalamiento para P3, no un defecto de P2.1.
+
+### 5.2 Cambios P2.1
+
+| Módulo | Cambio | Spec anchor |
+|---|---|---|
+| `src/application/use_cases/ingest_manual.py` | `_worker_plan() -> (configured, effective, source)`; `_effective_max_workers()` delega. `INGEST_CONFIG` publica `max_workers` (cap por archivos), `configured`, `effective`, `source=vlm_serial_guard\|settings.ingest_max_workers` y `vlm_enabled`. `_enrich_visual_chunks` consume `LLMCallMetrics` (solo si el motor lo soporta) y registra desglose; `VISUAL_ENRICHMENT source=vlm` añade `vlm_ms`, `queue_ms`, `role_ms`, `transport_ms`, `residual_ms`. `_commit_window` mide consolidación y emite `persist_ms`/`requested`; devuelve también los segundos de checkpoint. `INGEST_METRICS` añade `checkpoint_s` y `telemetry_s` | [[.ai-wiki/spec-multimodal-flows]] §8.5/§8.9 · [[.ai-wiki/spec-contracts-schemas]] §10.10 |
+| `src/domain/models/telemetry.py` | `LLMCallMetrics` añade `role_activation_seconds` y `transport_seconds` (defaults `0.0`, compatibles); documentan la partición de `total_seconds` junto a `queue_wait_seconds` | [[.ai-wiki/spec-contracts-schemas]] §10.7 |
+| `src/infrastructure/adapters/local_llm_adapter.py` | `analyze_image` mide espera en cola (también al agotarse), entrada al contexto de activación de rol y transporte HTTP; los publica en `LLMCallMetrics`. `generate_response` conserva su semántica y usa el presupuesto de generación resuelto | [[.ai-wiki/spec-contracts-schemas]] §10.5/§10.7 |
+| `src/infrastructure/adapters/model_lifecycle.py` | El log `MODEL_LIFECYCLE action=role_switch` añade `lock_wait_ms` y `release_ms` (números, Zero-Log) | [[.ai-wiki/spec-architecture-target]] §2.7 |
+| `src/domain/services/visual_enrichment_telemetry.py` | Acumuladores `queue_ms`, `role_ms`, `transport_ms`, `checkpoint_ms` y métodos `record_vlm_breakdown` / `record_checkpoint_consolidation`; la cuadratura (`accounting`, `unaccounted`, `aborted_pending`) no cambia | [[.ai-wiki/spec-contracts-schemas]] §10.10 |
+| `src/infrastructure/config/settings.py` | Defaults alineados al bloque vigente: visión `120.0`, cola `120.0`, legado texto `300`. Propiedad `effective_generation_read_timeout_seconds`: si `llm_generation_read_timeout_seconds` fue configurado explícitamente gana; si no, se usa `llm_timeout_seconds` (compatibilidad, preserva el `300` de `.env`). Validador existente `queue >= vision` se mantiene | [[.ai-wiki/spec-local-environment]] · [[.ai-wiki/spec-contracts-schemas]] §10.8 |
+
+**Zero-Log (taxonomía cerrada):** las únicas claves nuevas son numéricas o booleanas (`max_workers`, `configured`, `effective`, `source`, `vlm_enabled`, `vlm_ms`, `queue_ms`, `role_ms`, `transport_ms`, `residual_ms`, `persist_ms`, `checkpoint_ms`, `requested`, `checkpoint_s`, `telemetry_s`, `lock_wait_ms`, `release_ms`). No se registran rutas, prompts, hashes crudos, payloads ni contenido documental.
+
+### 5.3 Pendientes para P3 (fuera de alcance P2.1)
+
+- Persistencia parcial de una ventana cuando falla un micro-lote de upsert (hoy el checkpoint refleja lo persistido).
+- Agotamiento del presupuesto de enfriamiento: evaluar presupuesto por inferencia o rearme acotado en lugar de dejar de enfriar hasta el final del lote.
+
+### 5.4 Compuertas y evidencia de cierre
+
+Estado: **Cerrada**. Rama `fix/p2-1-observability-transport-config` (commit P2.1 desde `develop` @ `bcd03c1`).
+
+| Compuerta | Resultado | Evidencia |
+|---|---|---|
+| `uv run --no-sync ruff check .` | ✅ | `All checks passed!` |
+| `uv run --no-sync ruff format --check .` | ✅ | `120 files already formatted` |
+| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 59 source files` |
+| `uv run --no-sync python -m pytest -q` | ✅ | `308 passed, 6 warnings`, cobertura **85.44% >= 80%** |
+| `just gate` | ✅ | `Gate estructural completo en verde.` |
+| `maas sync .ai-wiki` / `maas check` | ✅ | 12 nodos sincronizados; 0 colgantes y 0 aislados (ciclos intencionales) |
+
+Pruebas P2.1: nueva suite `tests/unit/application/test_ingest_manual_p2_1.py` (plan de workers y origen del log, desglose cola/rol/transporte, consolidación de checkpoint) más extensiones en `test_visual_enrichment_telemetry.py`, `test_local_llm_adapter.py`, `test_model_lifecycle.py` y `test_settings.py`.
+
+Evidencia de configuración (`.env` vigente, sin revertir valores): `INGEST_MAX_WORKERS=2`, `INGEST_VLM_ENRICHMENT_ENABLED=True`, `LLM_VISION_READ_TIMEOUT_SECONDS=120.0`, `LLM_QUEUE_TIMEOUT_SECONDS=120.0`, `LLM_TIMEOUT_SECONDS=300`, `effective_generation_read_timeout_seconds=300.0`.
+
+Muestras reales de log (corrida de pruebas):
+
+```text
+INGEST_CONFIG | max_workers=1 | configured=2 | effective=1 | source=vlm_serial_guard | vlm_enabled=true
+VISUAL_ENRICHMENT | kind=table | source=vlm | action=enriched | reason=none | elapsed_ms=0.3 | vlm_ms=1000.0 | queue_ms=200.0 | role_ms=300.0 | transport_ms=400.0 | residual_ms=100.0
+VISUAL_ENRICHMENT_SUMMARY | ... inference_ms=0.3 | queue_ms=400.0 | role_ms=600.0 | transport_ms=800.0 | checkpoint_ms=0.5 | ... accounting=square | unaccounted=0 | ... windows_committed=1 | checkpoints=1 ...
+INGEST_METRICS | ... checkpoint_s=0.010 | telemetry_s=0.000 | ...
+```

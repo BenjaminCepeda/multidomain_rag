@@ -24,8 +24,9 @@ class Settings(BaseSettings):
     llm_endpoint: str = Field(default="http://127.0.0.1:1234/v1")
     llm_model_chat: str = Field(default="qwen3-14b")
     llm_model_vision: str = Field(default="qwen2.5-vl-7b-instruct")
-    # Kept for backwards compatibility; generation has its own budget below.
-    llm_timeout_seconds: int = Field(default=180, ge=1)
+    # Legacy global text budget. It stays effective for generation unless the
+    # dedicated budget below is explicitly configured (see the accessor).
+    llm_timeout_seconds: int = Field(default=300, ge=1)
     llm_context_max_chars_per_chunk: int = Field(default=900, ge=100, le=8000)
     # Model lifecycle / 32GB RAM budget (SAD-02 §2.7, SAD-03 §10.1)
     llm_heavy_model_mutual_exclusion: bool = Field(default=True)
@@ -49,11 +50,11 @@ class Settings(BaseSettings):
     llm_generation_connect_timeout_seconds: float = Field(default=3.0, gt=0)
     llm_generation_read_timeout_seconds: float = Field(default=120.0, gt=0)
     llm_vision_connect_timeout_seconds: float = Field(default=3.0, gt=0)
-    llm_vision_read_timeout_seconds: float = Field(default=45.0, gt=0)
+    llm_vision_read_timeout_seconds: float = Field(default=120.0, gt=0)
     llm_max_concurrency: int = Field(default=1, ge=1, le=16)
     # Must be >= vision read timeout to avoid queue-starvation degrading
     # enrichment under serialized 32 GB model switching.
-    llm_queue_timeout_seconds: float = Field(default=60.0, gt=0)
+    llm_queue_timeout_seconds: float = Field(default=120.0, gt=0)
     llm_health_cache_seconds: float = Field(default=30.0, ge=0)
 
     # --- Multimodal payload budget ---
@@ -146,3 +147,16 @@ class Settings(BaseSettings):
         if self.ingest_adaptive_cooldown_budget_ms < self.ingest_adaptive_cooldown_max_ms:
             raise ValueError("cooldown budget must cover at least one max wait")
         return self
+
+    @property
+    def effective_generation_read_timeout_seconds(self) -> float:
+        """Resolve the text-generation read budget without conflating roles.
+
+        An explicitly configured dedicated budget wins; otherwise the legacy
+        global text budget stays effective for backwards compatibility (the
+        validated local ``.env`` sets it to 300 s). Vision reads and queue
+        waits keep their own fields.
+        """
+        if "llm_generation_read_timeout_seconds" in self.model_fields_set:
+            return self.llm_generation_read_timeout_seconds
+        return float(self.llm_timeout_seconds)

@@ -332,13 +332,18 @@ class LocalLLMAdapter(ILLMEngine):
             endpoint = endpoint or settings.llm_endpoint
             model_chat = model_chat or settings.llm_model_chat
             model_vision = model_vision or settings.llm_model_vision
+            explicit_timeout = timeout
             timeout = timeout or settings.llm_timeout_seconds
             self._router_timeout = (
                 settings.llm_router_connect_timeout_seconds,
                 settings.llm_router_read_timeout_seconds,
             )
             self._generation_connect_timeout = settings.llm_generation_connect_timeout_seconds
-            self._generation_read_timeout = float(timeout)
+            self._generation_read_timeout = (
+                float(explicit_timeout)
+                if explicit_timeout is not None
+                else settings.effective_generation_read_timeout_seconds
+            )
             self._vision_timeout = (
                 settings.llm_vision_connect_timeout_seconds,
                 settings.llm_vision_read_timeout_seconds,
@@ -1057,6 +1062,8 @@ class LocalLLMAdapter(ILLMEngine):
     def analyze_image(self, image_path: str, question: str | None = None) -> str:
         started = time.perf_counter()
         queue_wait = 0.0
+        role_activation = 0.0
+        transport = 0.0
         status = "ok"
         output_tokens: int | None = None
         payload_bytes = 0
@@ -1075,8 +1082,15 @@ class LocalLLMAdapter(ILLMEngine):
             if raw_size <= 0 or raw_size > self._max_bytes_per_image:
                 raise DataIncompleteError("La imagen excede el tamano permitido.")
 
-            queue_wait = self._acquire_slot()
-            acquired = True
+            queue_started = time.perf_counter()
+            try:
+                self._acquire_slot()
+                acquired = True
+            except LLMInferenceError:
+                status = "queue_timeout"
+                raise
+            finally:
+                queue_wait = time.perf_counter() - queue_started
             data = safe_path.read_bytes()
             image_bytes = len(data)
             width, height = _image_dimensions(data)
@@ -1105,9 +1119,15 @@ class LocalLLMAdapter(ILLMEngine):
             }
             payload_bytes = len(json.dumps(payload).encode("utf-8"))
             url = f"{self._endpoint}/chat/completions"
+            activation_started = time.perf_counter()
             try:
                 with self._activate("vision", self._model_vision):
-                    response = self._post_completion(url, payload, self._vision_timeout)
+                    role_activation = time.perf_counter() - activation_started
+                    transport_started = time.perf_counter()
+                    try:
+                        response = self._post_completion(url, payload, self._vision_timeout)
+                    finally:
+                        transport = time.perf_counter() - transport_started
             except requests.exceptions.Timeout as exc:
                 status = "timeout"
                 raise LLMInferenceError("Timeout en vision del LLM local.", exc) from exc
@@ -1156,6 +1176,8 @@ class LocalLLMAdapter(ILLMEngine):
                     status=status,
                     total_seconds=time.perf_counter() - started,
                     queue_wait_seconds=queue_wait,
+                    role_activation_seconds=role_activation,
+                    transport_seconds=transport,
                     images_attached=1 if image_bytes else 0,
                     image_bytes=image_bytes,
                     image_pixels=image_pixels,

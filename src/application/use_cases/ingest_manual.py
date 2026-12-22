@@ -11,6 +11,7 @@ from threading import Lock
 from src.application.dtos.ingestion_dtos import IngestionRequestDTO, IngestionResultDTO
 from src.domain.exceptions.core_errors import LLMInferenceError
 from src.domain.models.document import ManualChunk
+from src.domain.models.telemetry import LLMCallMetrics
 from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
@@ -83,11 +84,35 @@ class IngestManualUseCase:
             else None
         )
 
+    def _worker_plan(self) -> tuple[int, int, str]:
+        """Return ``(configured, effective, source)`` for ingestion workers.
+
+        The VLM is serialized (semaphore=1 + heavy-model mutual exclusion) on
+        the 32 GB WSL station, so a single file worker remains the guardrail
+        whenever visual enrichment is active. The source is explicit so the
+        log never attributes the containment cap to ``INGEST_MAX_WORKERS``.
+        """
+        configured = max(1, self._max_workers)
+        if self._llm_engine is not None and self._settings.ingest_vlm_enrichment_enabled:
+            return configured, 1, "vlm_serial_guard"
+        return configured, configured, "settings.ingest_max_workers"
+
     def _effective_max_workers(self) -> int:
         """Contain VLM contention: one file worker when serialized VLM is active."""
-        if self._llm_engine is not None and self._settings.ingest_vlm_enrichment_enabled:
-            return 1
-        return max(1, self._max_workers)
+        return self._worker_plan()[1]
+
+    def _consume_llm_call_metrics(self) -> LLMCallMetrics | None:
+        """Drain this thread's last adapter metrics when the engine supports them."""
+        if self._llm_engine is None:
+            return None
+        consume = getattr(self._llm_engine, "consume_call_metrics", None)
+        if not callable(consume):
+            return None
+        try:
+            metrics: LLMCallMetrics | None = consume()
+        except Exception:
+            return None
+        return metrics
 
     def _build_pacer(self) -> VisualEnrichmentPacer:
         """Create the tenant-partitioned adaptive cooldown service from settings."""
@@ -135,8 +160,21 @@ class IngestManualUseCase:
         run_id: str,
         window_index: int,
         window_count: int,
-    ) -> tuple[int, float, float]:
-        """Persist one clean window atomically and emit its immutable checkpoint."""
+    ) -> tuple[int, float, float, float]:
+        """Persist one clean window atomically and emit its immutable checkpoint.
+
+        ``windows_committed`` and ``checkpoints`` advance together, once per
+        clean consolidated window. On abort the active window and any later
+        ones are never persisted, while checkpoints already emitted for earlier
+        windows remain valid; a quarantined (degraded) window is not committed.
+        A micro-batch failure still commits the window with fewer persisted
+        chunks, so ``requested`` is emitted to make that partial outcome visible
+        (bounded follow-up for P3).
+
+        Returns ``(indexed, embed_seconds, upsert_seconds, checkpoint_seconds)``
+        where the last value covers the whole window consolidation.
+        """
+        commit_started = time.perf_counter()
         indexed = 0
         embed_seconds = 0.0
         upsert_seconds = 0.0
@@ -160,19 +198,28 @@ class IngestManualUseCase:
             window_count=window_count,
             chunks_persisted=indexed,
         )
+        checkpoint_started = time.perf_counter()
         telemetry.record_window_committed(tenant_id)
         telemetry.record_checkpoint(tenant_id)
+        persist_ms = (embed_seconds + upsert_seconds) * 1000.0
+        emit_ms = (time.perf_counter() - checkpoint_started) * 1000.0
         logger.info(
             "VISUAL_ENRICHMENT_CHECKPOINT | run_id=%s | window_index=%d | window_count=%d "
-            "| chunks=%d | degraded_persisted=%d | accounting=%s",
+            "| chunks=%d | requested=%d | degraded_persisted=%d | accounting=%s "
+            "| persist_ms=%.1f | emit_ms=%.1f",
             checkpoint.run_id,
             checkpoint.window_index,
             checkpoint.window_count,
             checkpoint.chunks_persisted,
+            len(window_chunks),
             checkpoint.degraded_persisted,
             checkpoint.accounting,
+            persist_ms,
+            emit_ms,
         )
-        return indexed, embed_seconds, upsert_seconds
+        consolidation_ms = (time.perf_counter() - commit_started) * 1000.0
+        telemetry.record_checkpoint_consolidation(tenant_id, consolidation_ms)
+        return indexed, embed_seconds, upsert_seconds, consolidation_ms / 1000.0
 
     def _enrich_visual_chunks(
         self,
@@ -312,6 +359,24 @@ class IngestManualUseCase:
                     context_window=str(chunk.metadata.get("surrounding_text_context", "")),
                 )
                 latency_ms = (time.perf_counter() - call_started) * 1000
+                call_metrics = self._consume_llm_call_metrics()
+                queue_ms = 0.0
+                role_ms = 0.0
+                transport_ms = 0.0
+                if call_metrics is not None:
+                    queue_ms = max(0.0, call_metrics.queue_wait_seconds * 1000.0)
+                    role_ms = max(0.0, call_metrics.role_activation_seconds * 1000.0)
+                    transport_ms = max(0.0, call_metrics.transport_seconds * 1000.0)
+                    telemetry.record_vlm_breakdown(
+                        tenant_id,
+                        queue_ms=queue_ms,
+                        role_activation_ms=role_ms,
+                        transport_ms=transport_ms,
+                    )
+                vlm_ms = (
+                    call_metrics.total_seconds * 1000.0 if call_metrics is not None else latency_ms
+                )
+                residual_ms = max(0.0, vlm_ms - queue_ms - role_ms - transport_ms)
                 degraded = bool(representation.get("degraded", False))
                 reason_code = (
                     str(representation.get("degradation_reason") or "vlm_error")
@@ -346,11 +411,17 @@ class IngestManualUseCase:
                 result_chunk = apply_visual_enrichment(chunk, representation)
                 logger.info(
                     "VISUAL_ENRICHMENT | kind=%s | source=vlm | action=%s | reason=%s | "
-                    "elapsed_ms=%.1f",
+                    "elapsed_ms=%.1f | vlm_ms=%.1f | queue_ms=%.1f | role_ms=%.1f | "
+                    "transport_ms=%.1f | residual_ms=%.1f",
                     plan.visual_kind.value,
                     "degraded" if degraded else "enriched",
                     reason_code,
                     latency_ms,
+                    vlm_ms,
+                    queue_ms,
+                    role_ms,
+                    transport_ms,
+                    residual_ms,
                 )
                 enriched.append(result_chunk)
                 if tripped:
@@ -463,6 +534,8 @@ class IngestManualUseCase:
         extract_seconds = 0.0
         embed_seconds = 0.0
         upsert_seconds = 0.0
+        checkpoint_seconds = 0.0
+        telemetry_seconds = 0.0
         embedded_chars = 0
         lock = Lock()
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
@@ -581,10 +654,16 @@ class IngestManualUseCase:
 
         total_files = len(paths_to_process)
         if total_files:
-            max_workers = min(self._effective_max_workers(), total_files)
+            configured_workers, effective_workers, worker_source = self._worker_plan()
+            max_workers = min(effective_workers, total_files)
             logger.info(
-                "INGEST_CONFIG | max_workers=%d (source=settings.ingest_max_workers)",
+                "INGEST_CONFIG | max_workers=%d | configured=%d | effective=%d | "
+                "source=%s | vlm_enabled=%s",
                 max_workers,
+                configured_workers,
+                effective_workers,
+                worker_source,
+                str(self._settings.ingest_vlm_enrichment_enabled).lower(),
             )
             window_size = max(1, int(getattr(self._settings, "ingestion_batch_size_extended", 10)))
             windows = (len(paths_to_process) + window_size - 1) // window_size
@@ -664,7 +743,7 @@ class IngestManualUseCase:
                         continue
 
                     confirmed_chunks.extend(window_chunks)
-                    added, e_seconds, u_seconds = self._commit_window(
+                    added, e_seconds, u_seconds, c_seconds = self._commit_window(
                         window_chunks,
                         telemetry,
                         tenant_id,
@@ -675,6 +754,7 @@ class IngestManualUseCase:
                     indexed_chunks += added
                     embed_seconds += e_seconds
                     upsert_seconds += u_seconds
+                    checkpoint_seconds += c_seconds
                     embedded_chars += sum(len(c.embedding_input) for c in window_chunks)
                     if progress_callback:
                         progress_callback(
@@ -688,6 +768,7 @@ class IngestManualUseCase:
                     telemetry,
                     protected=confirmed_chunks,
                 )
+                summary_started = time.perf_counter()
                 logger.info(
                     telemetry.render_summary(
                         tenant_id,
@@ -700,11 +781,13 @@ class IngestManualUseCase:
                         baseline=pacer.baseline_status(tenant_id),
                     )
                 )
+                telemetry_seconds += time.perf_counter() - summary_started
                 raise
             if quarantined_chunks:
                 self._cleanup_artifacts(
                     tenant_id, quarantined_chunks, telemetry, protected=confirmed_chunks
                 )
+            summary_started = time.perf_counter()
             logger.info(
                 telemetry.render_summary(
                     tenant_id,
@@ -717,6 +800,7 @@ class IngestManualUseCase:
                     baseline=pacer.baseline_status(tenant_id),
                 )
             )
+            telemetry_seconds += time.perf_counter() - summary_started
             observed = telemetry.effective_inference_ms(tenant_id)
             if observed is not None:
                 self._reference_inference_ms[tenant_id] = observed
@@ -731,6 +815,7 @@ class IngestManualUseCase:
         duration_seconds = time.perf_counter() - start_time
         logger.info(
             "INGEST_METRICS | total_s=%.3f | extract_s=%.3f | embed_s=%.3f | upsert_s=%.3f "
+            "| checkpoint_s=%.3f | telemetry_s=%.3f "
             "| files_ok=%d | files_fail=%d | skipped_duplicates=%d | chunks=%d | visuals=%d "
             "| images=%d | embedded_chars=%d | micro_batch_size=%d | embed_batch_size=%d "
             "| exceptions=%d",
@@ -738,6 +823,8 @@ class IngestManualUseCase:
             extract_seconds,
             embed_seconds,
             upsert_seconds,
+            checkpoint_seconds,
+            telemetry_seconds,
             documents_processed,
             len(failed_files),
             skipped_duplicates,

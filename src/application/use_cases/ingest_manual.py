@@ -1,5 +1,5 @@
-# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6/§8.9 · [[spec-technical-debt]]
-# Contract: [[spec-contracts-schemas]] §10.7/§10.10
+# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6/§8.9/§8.10 · [[spec-technical-debt]]
+# Contract: [[spec-contracts-schemas]] §10.7/§10.10/§10.11
 # src/application/use_cases/ingest_manual.py
 import logging
 import os
@@ -27,6 +27,10 @@ from src.domain.services.visual_enrichment import (
 )
 from src.domain.services.visual_enrichment_cache import InMemoryVisualEnrichmentCache
 from src.domain.services.visual_enrichment_guard import SAFE_ABORT_MESSAGE, VisualEnrichmentGuard
+from src.domain.services.visual_enrichment_pacer import (
+    COOLDOWN_BUDGET_EXHAUSTED,
+    VisualEnrichmentPacer,
+)
 from src.domain.services.visual_enrichment_policy import (
     VisualSkipReason,
     plan_visual_enrichment,
@@ -51,6 +55,7 @@ class IngestManualUseCase:
         llm_engine: ILLMEngine | None = None,
         visual_enrichment_cache: IVisualEnrichmentCache | None = None,
         visual_enrichment_guard: VisualEnrichmentGuard | None = None,
+        visual_enrichment_pacer: VisualEnrichmentPacer | None = None,
     ) -> None:
         self._extractor: IDocumentExtractor = extractor
         self._repository: IVectorRepository = repository
@@ -59,6 +64,7 @@ class IngestManualUseCase:
         self._max_workers = int(getattr(self._settings, "ingest_max_workers", 4))
         self._llm_engine = llm_engine
         self._visual_guard = visual_enrichment_guard
+        self._visual_pacer = visual_enrichment_pacer
         self._reference_inference_ms: dict[str, float] = {}
         self._visual_cache: IVisualEnrichmentCache | None = (
             visual_enrichment_cache
@@ -74,18 +80,37 @@ class IngestManualUseCase:
             return 1
         return max(1, self._max_workers)
 
+    def _build_pacer(self) -> VisualEnrichmentPacer:
+        """Create the tenant-partitioned adaptive cooldown service from settings."""
+        return VisualEnrichmentPacer(
+            enabled=bool(getattr(self._settings, "ingest_adaptive_cooldown_enabled", True)),
+            window_size=int(getattr(self._settings, "ingest_adaptive_cooldown_window", 5)),
+            ratio=float(getattr(self._settings, "ingest_adaptive_cooldown_ratio", 1.5)),
+            min_increase_ms=float(
+                getattr(self._settings, "ingest_adaptive_cooldown_min_increase_ms", 250.0)
+            ),
+            base_cooldown_ms=float(
+                getattr(self._settings, "ingest_adaptive_cooldown_base_ms", 500.0)
+            ),
+            max_cooldown_ms=float(
+                getattr(self._settings, "ingest_adaptive_cooldown_max_ms", 2000.0)
+            ),
+            budget_ms=float(getattr(self._settings, "ingest_adaptive_cooldown_budget_ms", 10000.0)),
+        )
+
     def _enrich_visual_chunks(
         self,
         chunks: list[ManualChunk],
         *,
         guard: VisualEnrichmentGuard,
         telemetry: VisualEnrichmentTelemetry,
+        pacer: VisualEnrichmentPacer | None,
     ) -> list[ManualChunk]:
-        """Enrich eligible visual chunks with batch-scoped reuse and early abort.
+        """Enrich eligible visual chunks with reuse, adaptive cooldown and early abort.
 
-        Cache reuse is neutral for the unavailability streak; only effective VLM
-        inference outcomes update the tenant-partitioned guard. The guard is
-        checked before any VLM call so no wait windows are burned once tripped.
+        Cache reuse is neutral for both the unavailability streak and the latency
+        moving average. The guard is checked before any wait or VLM call, and
+        cooldown applies only to cache misses needing effective inference.
         """
         if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
             return chunks
@@ -117,12 +142,7 @@ class IngestManualUseCase:
 
             asset_path = plan.asset.path
             if not os.path.isfile(asset_path):
-                telemetry.record_chunk(
-                    tenant_id,
-                    pre_degraded=plan.pre_degraded,
-                    no_context=not plan.has_context,
-                    skip_reason=VisualSkipReason.ASSET_MISSING.value,
-                )
+                telemetry.record_eligible_skip(tenant_id, VisualSkipReason.ASSET_MISSING.value)
                 enriched.append(chunk)
                 continue
 
@@ -165,6 +185,17 @@ class IngestManualUseCase:
                     enriched.append(result_chunk)
                     continue
 
+                if pacer is not None:
+                    cooldown_reason, cooldown_ms = pacer.acquire(tenant_id)
+                    if cooldown_reason == COOLDOWN_BUDGET_EXHAUSTED:
+                        telemetry.record_cooldown_budget_exhausted(tenant_id)
+                    elif cooldown_reason is not None and cooldown_ms > 0:
+                        telemetry.record_cooldown(tenant_id, cooldown_reason, cooldown_ms)
+                        logger.info(
+                            "VISUAL_ENRICHMENT | action=cooldown | reason=%s | duration_ms=%.1f",
+                            cooldown_reason,
+                            cooldown_ms,
+                        )
                 representation = enrich_visual_representation(
                     llm_engine=self._llm_engine,
                     image_path=asset_path,
@@ -186,6 +217,8 @@ class IngestManualUseCase:
                     degraded=degraded,
                     reason_code=reason_code,
                 )
+                if not degraded and pacer is not None:
+                    pacer.record_effective_inference(tenant_id, latency_ms)
                 if degraded:
                     telemetry.record_cache_store_skipped_degraded(tenant_id)
                 elif self._visual_cache is not None and cache_key is not None:
@@ -215,9 +248,7 @@ class IngestManualUseCase:
             except LLMInferenceError:
                 raise
             except Exception:
-                telemetry.record_chunk(
-                    tenant_id, skip_reason=VisualSkipReason.UNEXPECTED_ERROR.value
-                )
+                telemetry.record_eligible_skip(tenant_id, VisualSkipReason.UNEXPECTED_ERROR.value)
                 logger.warning(
                     "VISUAL_ENRICHMENT | kind=%s | action=skipped | reason=unexpected_error | "
                     "elapsed_ms=%.1f",
@@ -235,11 +266,14 @@ class IngestManualUseCase:
         *,
         guard: VisualEnrichmentGuard,
         telemetry: VisualEnrichmentTelemetry,
+        pacer: VisualEnrichmentPacer | None,
     ) -> tuple[str, list[ManualChunk], int, int]:
         images_count = 0
         try:
             chunks = self._extractor.extract_chunks(path_str, file_hash=file_hash)
-            chunks = self._enrich_visual_chunks(chunks, guard=guard, telemetry=telemetry)
+            chunks = self._enrich_visual_chunks(
+                chunks, guard=guard, telemetry=telemetry, pacer=pacer
+            )
             for c in chunks:
                 try:
                     if not c.is_visual:
@@ -310,6 +344,8 @@ class IngestManualUseCase:
         lock = Lock()
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
         guard = self._visual_guard if self._visual_guard is not None else VisualEnrichmentGuard()
+        pacer = self._visual_pacer if self._visual_pacer is not None else self._build_pacer()
+        pacer.start_batch(tenant_id)
         telemetry = VisualEnrichmentTelemetry()
         reference_inference_ms = self._reference_inference_ms.get(tenant_id, 0.0)
 
@@ -419,39 +455,51 @@ class IngestManualUseCase:
                 "INGEST_CONFIG | max_workers=%d (source=settings.ingest_max_workers)",
                 max_workers,
             )
+            window_size = max(1, int(getattr(self._settings, "ingestion_batch_size_extended", 10)))
+            windows = (len(paths_to_process) + window_size - 1) // window_size
             extract_started = time.perf_counter()
             try:
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    futures = {
-                        executor.submit(
-                            self._process_file, p, file_hashes[p], guard=guard, telemetry=telemetry
-                        ): p
-                        for p in paths_to_process
-                    }
-                    for fut in as_completed(futures):
-                        path_str = futures[fut]
-                        try:
-                            path_res, chunks, c_count, i_count = fut.result()
-                            with lock:
-                                file_success[path_res] = True
-                                if chunks:
-                                    all_chunks.extend(chunks)
-                                total_images += i_count
-                            logger.info(
-                                "INGEST_EXTRACT | source=%s | chunks=%d",
-                                os.path.basename(path_res),
-                                c_count,
-                            )
-                        except LLMInferenceError:
-                            for pending in futures:
-                                pending.cancel()
-                            raise
-                        except Exception:
-                            with lock:
-                                file_success[path_str] = False
-                                failed_files.append(path_str)
-                                controlled_exceptions += 1
-                            continue
+                for window_index in range(windows):
+                    window_paths = paths_to_process[
+                        window_index * window_size : (window_index + 1) * window_size
+                    ]
+                    window_workers = min(self._effective_max_workers(), len(window_paths))
+                    with ThreadPoolExecutor(max_workers=window_workers) as executor:
+                        futures = {
+                            executor.submit(
+                                self._process_file,
+                                p,
+                                file_hashes[p],
+                                guard=guard,
+                                telemetry=telemetry,
+                                pacer=pacer,
+                            ): p
+                            for p in window_paths
+                        }
+                        for fut in as_completed(futures):
+                            path_str = futures[fut]
+                            try:
+                                path_res, chunks, c_count, i_count = fut.result()
+                                with lock:
+                                    file_success[path_res] = True
+                                    if chunks:
+                                        all_chunks.extend(chunks)
+                                    total_images += i_count
+                                logger.info(
+                                    "INGEST_EXTRACT | source=%s | chunks=%d",
+                                    os.path.basename(path_res),
+                                    c_count,
+                                )
+                            except LLMInferenceError:
+                                for pending in futures:
+                                    pending.cancel()
+                                raise
+                            except Exception:
+                                with lock:
+                                    file_success[path_str] = False
+                                    failed_files.append(path_str)
+                                    controlled_exceptions += 1
+                                continue
             except LLMInferenceError:
                 logger.info(
                     telemetry.render_summary(
@@ -459,6 +507,8 @@ class IngestManualUseCase:
                         action="aborted",
                         elapsed_ms=(time.perf_counter() - extract_started) * 1000,
                         reference_inference_ms=reference_inference_ms,
+                        windows=windows,
+                        window_size=window_size,
                     )
                 )
                 raise
@@ -468,6 +518,8 @@ class IngestManualUseCase:
                     action="completed",
                     elapsed_ms=(time.perf_counter() - extract_started) * 1000,
                     reference_inference_ms=reference_inference_ms,
+                    windows=windows,
+                    window_size=window_size,
                 )
             )
             observed = telemetry.effective_inference_ms(tenant_id)

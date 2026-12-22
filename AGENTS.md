@@ -59,4 +59,12 @@ Usa la base compartida local de `maas` y el `--tenant` de este proyecto (`multid
 
 - **Gitflow:** Rama base `develop`; prohibido hacer commit directo en `develop`. Crea ramas desde `develop` (`feat/...`, `fix/...`, `docs/...`, `chore/...`).
 - **Idioma:** Conversación en **Español**; nombres de ramas, commits (**Conventional Commits**) y título/descripción de **PR** en **Inglés**.
-- **Entrega:** Al cerrar la tarea y pasar las compuertas, actualiza `.ai-wiki/` + `maas` + `MEMORY.md` (+ `README.md` si aplica), haz `push` de la rama y entrega título y descripción del PR en Markdown en Inglés. El Arquitecto (usuario) crea y fusiona el PR, realiza validación y retroalimenta.
+- **Entrega:** Al cerrar la tarea y pasar las compuertas, actualiza `.ai-wiki/` + `maas` + `MEMORY.md` (+ `README.md` si aplica), haz `push` de la rama y entrega título y descripción del PR en Markdown listo para pegar en GitHub (en Inglés) siguiendo esta plantilla exacta:
+  - **Title:** `<type(scope): concise summary>`
+  - **Summary:** 1–3 lines stating the objective and verification scope.
+  - **Changes:** grouped bullets by layer/component (`- Layer: ...`).
+  - **Architecture Impact:** layers touched, port/contract changes, and spec anchors (`SAD-...`).
+  - **Testing:** executed checks, pass counts, and coverage.
+  - **Checklist:** `- [x]` / `- [ ]` for TDD, traceable degradation, zero-leak/no secrets, `MEMORY.md` updated, and `.ai-wiki` sync.
+  - **Breaking Changes:** `None` or explicit migration notes.
+  El Arquitecto (usuario) crea y fusiona el PR, realiza validación y retroalimenta.

@@ -36,15 +36,35 @@ class VisualEnrichmentMetrics:
     reuse_ms: float = 0.0
     inference_ms: float = 0.0
     degraded_ms: float = 0.0
+    eligible_omitted: int = 0
+    aborted_pending: int = 0
+    cooldown_events: int = 0
+    cooldown_ms: float = 0.0
+    cooldown_budget_exhausted: int = 0
     skipped: Counter[str] = field(default_factory=Counter)
     degrade_reasons: Counter[str] = field(default_factory=Counter)
+    cooldown_reasons: Counter[str] = field(default_factory=Counter)
 
-    def render(self, action: str, elapsed_ms: float, *, reference_inference_ms: float = 0.0) -> str:
+    def render(
+        self,
+        action: str,
+        elapsed_ms: float,
+        *,
+        reference_inference_ms: float = 0.0,
+        windows: int = 0,
+        window_size: int = 0,
+    ) -> str:
         enriched = self.reused + self.inferred
         mean_inference_ms = (
             self.inference_ms / self.inferred if self.inferred else reference_inference_ms
         )
         reuse_saved_ms = self.reused * mean_inference_ms
+        accounted = self.reused + self.inferred + self.degraded + self.eligible_omitted
+        aborted_pending = max(0, self.eligible - accounted) if action == "aborted" else 0
+        unaccounted = abs(self.eligible - (accounted + aborted_pending)) + abs(
+            self.chunks - (self.eligible + self.omitted - self.eligible_omitted)
+        )
+        accounting = "square" if unaccounted == 0 else "mismatch"
         return (
             f"VISUAL_ENRICHMENT_SUMMARY | action={action} | chunks={self.chunks} | "
             f"eligible={self.eligible} | reused={self.reused} | inferred={self.inferred} | "
@@ -59,7 +79,14 @@ class VisualEnrichmentMetrics:
             f"cache_store_failures={self.cache_store_failures} | "
             f"reuse_ms={self.reuse_ms:.1f} | inference_ms={self.inference_ms:.1f} | "
             f"degraded_ms={self.degraded_ms:.1f} | reuse_saved_ms={reuse_saved_ms:.1f} | "
-            f"reference_inference_ms={mean_inference_ms:.1f} | elapsed_ms={elapsed_ms:.1f}"
+            f"reference_inference_ms={mean_inference_ms:.1f} | "
+            f"eligible_omitted={self.eligible_omitted} | aborted_pending={aborted_pending} | "
+            f"accounting={accounting} | "
+            f"unaccounted={unaccounted} | cooldown_events={self.cooldown_events} | "
+            f"cooldown_ms={self.cooldown_ms:.1f} | "
+            f"cooldown_reasons={_render_counts(self.cooldown_reasons)} | "
+            f"cooldown_budget_exhausted={self.cooldown_budget_exhausted} | "
+            f"windows={windows} | window_size={window_size} | elapsed_ms={elapsed_ms:.1f}"
         )
 
 
@@ -91,6 +118,26 @@ class VisualEnrichmentTelemetry:
             if skip_reason is not None:
                 m.omitted += 1
                 m.skipped[skip_reason] += 1
+
+    def record_eligible_skip(self, tenant_id: str, reason_code: str) -> None:
+        """Account for one eligible chunk skipped without a VLM call (no chunk double count)."""
+        with self._lock:
+            m = self._metrics(tenant_id)
+            m.omitted += 1
+            m.eligible_omitted += 1
+            m.skipped[reason_code] += 1
+
+    def record_cooldown(self, tenant_id: str, reason_code: str, duration_ms: float) -> None:
+        """Record one bounded adaptive cooldown wait and its reason."""
+        with self._lock:
+            m = self._metrics(tenant_id)
+            m.cooldown_events += 1
+            m.cooldown_ms += duration_ms
+            m.cooldown_reasons[reason_code] += 1
+
+    def record_cooldown_budget_exhausted(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).cooldown_budget_exhausted += 1
 
     def record_cache_miss(self, tenant_id: str) -> None:
         with self._lock:
@@ -143,10 +190,18 @@ class VisualEnrichmentTelemetry:
         action: str,
         elapsed_ms: float,
         reference_inference_ms: float = 0.0,
+        windows: int = 0,
+        window_size: int = 0,
     ) -> str:
         with self._lock:
             metrics = self._metrics(tenant_id)
-            return metrics.render(action, elapsed_ms, reference_inference_ms=reference_inference_ms)
+            return metrics.render(
+                action,
+                elapsed_ms,
+                reference_inference_ms=reference_inference_ms,
+                windows=windows,
+                window_size=window_size,
+            )
 
     def effective_inference_ms(self, tenant_id: str) -> float | None:
         """Mean effective VLM inference latency for this tenant, if any occurred."""

@@ -102,3 +102,15 @@ Las secciones 2–6 documentan la línea base histórica. Estado tras preflight 
 | `just gate` | ✅ | `Gate estructural completo en verde.` |
 
 Cobertura nueva: `service_status`, `UIStatePresenter`, preflight/abort fail-fast VLM, cap de workers, estabilización P0 (`VisualEnrichmentGuard`, `VisualEnrichmentTelemetry`, aborto global sin persistencia parcial, ahorro latencial y zero-leak; ver [[.ai-wiki/spec-phase1-p0-audit]]) y Fase 1 caché determinista (`IVisualEnrichmentCache`, `InMemoryVisualEnrichmentCache`, `test_ingest_manual_cache.py`): reutilización intra-lote/entre corridas, invalidación por versión de política y transformación, bloqueo de estados degradados, aislamiento por tenant, degradación segura ante fallo de caché, compatibilidad con corte temprano y resumen con contadores cerrados. Sin Qdrant/LM Studio reales.
+
+## 8. Estado vigente (Fase 2 P1, rama `feat/adaptive-visual-enrichment-p1`)
+
+| Compuerta | Resultado | Evidencia |
+|---|---|---|
+| `uv run --no-sync ruff check .` | ✅ | `All checks passed!` |
+| `uv run --no-sync ruff format --check .` | ✅ | `115 files already formatted` |
+| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 58 source files` |
+| `uv run --no-sync python -m pytest -q` | ✅ | `277 passed, 6 warnings`, cobertura **84.56% >= 80%** |
+| `just gate` | ✅ | `Gate estructural completo en verde.` |
+
+Cobertura añadida en P1: `VisualEnrichmentPacer` (promedio móvil de inferencias efectivas, decisión acotada por incremento, presupuesto por lote, tenant isolation, inactividad con latencia estable), telemetría de cuadratura (`accounting=square|mismatch`, `unaccounted`, `aborted_pending`, motivos de enfriamiento de taxonomía cerrada) y orquestación de `IngestManualUseCase` (orden plan→guarda→caché→enfriamiento→inferencia→telemetría, `record_eligible_skip` sin doble conteo, prevalencia del aborto global `scope=batch`, ventanas acotadas y reanudación desde caché sin re-enriquecimiento). Informe único y evidencia comparativa en [[.ai-wiki/spec-phase2-p1-audit]].

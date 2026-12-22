@@ -8,14 +8,14 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `feat/visual-enrichment-cache` (creada desde `develop`) |
-| Propósito de la rama | Fase 1: caché determinista de enriquecimiento visual, aislada por tenant y versionada, desacoplada del motor/ensamblador |
+| Rama de trabajo | `fix/visual-enrichment-p0-stabilization` (creada desde `develop`) |
+| Propósito de la rama | Estabilización P0 de Fase 1: trazabilidad de repetición/ahorro, corte temprano de lote por tenant e integridad del índice |
 | Base de código | `develop` @ `36fc5cc` (merge PR #44, gobernanza base) |
-| Wiki | 9 nodos en `.ai-wiki/`; 54 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
-| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado (9 nodos, 54 enlaces, 0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
-| Compuertas | `ruff` ✅ · `format` ✅ (105 archivos) · `mypy` ✅ (55 fuentes) · `pytest` ✅ (252/252, 83.71%) · `just gate` ✅ |
-| Pruebas | 252/252 pasan (E2E D-10 + preflight/contención + caché visual); cobertura 83.71% >= 80% |
-| PR | PRs previos mergeados (#53). PR de esta rama lo crea/fusiona el Arquitecto |
+| Wiki | 10 nodos en `.ai-wiki/` (inc. SAD-09 informe único P0); 60 enlaces; 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
+| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado (10 nodos, 60 enlaces, 0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
+| Compuertas | `ruff` ✅ · `format` ✅ (111 archivos) · `mypy` ✅ (57 fuentes) · `pytest` ✅ (264/264, 84.19%) · `just gate` ✅ |
+| Pruebas | 264/264 pasan (E2E D-10 + preflight/contención + caché visual + estabilización P0); cobertura 84.19% >= 80% |
+| PR | PRs previos mergeados (#53–#56, incl. Fase 1 caché visual). PR de esta rama lo crea/fusiona el Arquitecto |
 
 ---
 
@@ -50,6 +50,8 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 | 2026-12-21 | Contención VLM en `fix/vlm-ingest-timeout-contention` (TDD) | Evaluación controlada sobre corpus `data/smoke_test` (2 PDFs, 119 piezas visuales): con VLM habilitado y fallos sostenidos se observó contención (max_active=2 con 4 workers) y corrida prolongada sin abort. Se fija cap a 1 worker efectivo cuando VLM habilitado y abort fail-fast ante `vlm_unavailable`/`vlm_timeout`/`vision_unsupported` consecutivos (sin persistencia parcial). Resultado: 4 llamadas VLM, max_active=1, abort seguro en ~4.35s (simulado). Preflight/estado dual preservados. |
 
 | 2026-12-22 | Fase 1 caché visual en `feat/visual-enrichment-cache` (TDD) | Nuevo puerto auxiliar `IVisualEnrichmentCache` + `InMemoryVisualEnrichmentCache` (dominio puro, sin cambios en `CompositionRoot` ni en puertos existentes). Clave: tenant + sha256 de activo derivado + `VLM_ENRICHMENT_POLICY_VERSION` + `VISUAL_TRANSFORM_VERSION` + tipo visual. Solo se cachean representaciones no degradadas; fallos de caché → miss con log cerrado. Empírico `data/smoke_test` (261 chunks, 119 elegibles, VLM stub): corrida 1 hits=61/misses=58/vlm_calls=58/3.77s/degraded=1, corrida 2 hits=118/misses=1/vlm_calls=59/3.81s (reintento del degradado, no cacheado) frente a 119 llamadas por corrida sin caché; preflight y corte temprano intactos. |
+
+| 2026-12-22 | Estabilización P0 en `fix/visual-enrichment-p0-stabilization` (TDD, SAD-09) | `VisualEnrichmentGuard` (racha por inquilino/lote, reutilización neutral, `check_before_inference`) y `VisualEnrichmentTelemetry` (resumen único `completed|aborted`, `reused`/`inferred`/`degraded`, `reuse_saved_ms` con referencia latencial por tenant). Comparativa `data/smoke_test`: degradado 80% caché pasó de sin aborto / 16 timeouts / `upserts=2` a aborto de lote / 2 timeouts / `upserts=0`; frío `reused=61`/`inferred=57`/`reuse_saved_ms=1252.4`, caliente `reused=118`/`inferred=0`/`reuse_saved_ms=2422.8`. 264/264, 84.19%. |
 
 ## 3. Hallazgos del levantamiento
 

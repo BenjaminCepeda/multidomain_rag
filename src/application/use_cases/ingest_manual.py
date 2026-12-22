@@ -1,10 +1,9 @@
-# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6 · [[spec-technical-debt]]
-# Contract: [[spec-contracts-schemas]] §10.7
+# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6/§8.9 · [[spec-technical-debt]]
+# Contract: [[spec-contracts-schemas]] §10.7/§10.10
 # src/application/use_cases/ingest_manual.py
 import logging
 import os
 import time
-from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
@@ -27,20 +26,17 @@ from src.domain.services.visual_enrichment import (
     enrich_visual_representation,
 )
 from src.domain.services.visual_enrichment_cache import InMemoryVisualEnrichmentCache
+from src.domain.services.visual_enrichment_guard import SAFE_ABORT_MESSAGE, VisualEnrichmentGuard
 from src.domain.services.visual_enrichment_policy import (
     VisualSkipReason,
     plan_visual_enrichment,
 )
+from src.domain.services.visual_enrichment_telemetry import VisualEnrichmentTelemetry
 from src.infrastructure.config.settings import Settings
 
 logger = logging.getLogger(__name__)
 
 MICRO_BATCH_SIZE = 250
-
-
-def _render_counts(counters: Counter[str]) -> str:
-    """Render closed reason codes in stable order without any raw metadata."""
-    return ",".join(f"{reason}:{count}" for reason, count in sorted(counters.items())) or "none"
 
 
 class IngestManualUseCase:
@@ -54,6 +50,7 @@ class IngestManualUseCase:
         settings: Settings | None = None,
         llm_engine: ILLMEngine | None = None,
         visual_enrichment_cache: IVisualEnrichmentCache | None = None,
+        visual_enrichment_guard: VisualEnrichmentGuard | None = None,
     ) -> None:
         self._extractor: IDocumentExtractor = extractor
         self._repository: IVectorRepository = repository
@@ -61,6 +58,8 @@ class IngestManualUseCase:
         self._settings = settings or Settings()
         self._max_workers = int(getattr(self._settings, "ingest_max_workers", 4))
         self._llm_engine = llm_engine
+        self._visual_guard = visual_enrichment_guard
+        self._reference_inference_ms: dict[str, float] = {}
         self._visual_cache: IVisualEnrichmentCache | None = (
             visual_enrichment_cache
             if visual_enrichment_cache is not None
@@ -75,58 +74,66 @@ class IngestManualUseCase:
             return 1
         return max(1, self._max_workers)
 
-    def _enrich_visual_chunks(self, chunks: list[ManualChunk]) -> list[ManualChunk]:
-        """Enrich eligible visual chunks using the pure domain policy.
+    def _enrich_visual_chunks(
+        self,
+        chunks: list[ManualChunk],
+        *,
+        guard: VisualEnrichmentGuard,
+        telemetry: VisualEnrichmentTelemetry,
+    ) -> list[ManualChunk]:
+        """Enrich eligible visual chunks with batch-scoped reuse and early abort.
 
-        Degradation and surrounding context are telemetry only: they never decide
-        whether the VLM is called. Eligibility is a single deterministic rule
-        owned by ``visual_enrichment_policy``.
+        Cache reuse is neutral for the unavailability streak; only effective VLM
+        inference outcomes update the tenant-partitioned guard. The guard is
+        checked before any VLM call so no wait windows are burned once tripped.
         """
         if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
             return chunks
 
         enriched: list[ManualChunk] = []
-        started = time.perf_counter()
-        skipped: Counter[str] = Counter()
-        degrade_reasons: Counter[str] = Counter()
-        enriched_count = 0
-        degraded_count = 0
-        pre_degraded_count = 0
-        no_context_count = 0
-        consecutive_unavailable = 0
-        max_consecutive_unavailable = 2
-        cache_hits = 0
-        cache_misses = 0
-        cache_store_skipped_degraded = 0
-        cache_lookup_failures = 0
-        cache_store_failures = 0
+        tenant_id = str(getattr(self._settings, "tenant_id", "default"))
 
         for chunk in chunks:
             plan = plan_visual_enrichment(chunk)
-            if plan.pre_degraded:
-                pre_degraded_count += 1
-            if not plan.has_context:
-                no_context_count += 1
+            call_started = time.perf_counter()
 
             if not plan.eligible or plan.asset is None or plan.visual_kind is None:
                 reason = plan.skip_reason or VisualSkipReason.UNEXPECTED_ERROR
-                skipped[reason.value] += 1
+                telemetry.record_chunk(
+                    tenant_id,
+                    pre_degraded=plan.pre_degraded,
+                    no_context=not plan.has_context,
+                    skip_reason=reason.value,
+                )
                 enriched.append(chunk)
                 continue
+
+            telemetry.record_chunk(
+                tenant_id,
+                eligible=True,
+                pre_degraded=plan.pre_degraded,
+                no_context=not plan.has_context,
+            )
 
             asset_path = plan.asset.path
             if not os.path.isfile(asset_path):
-                skipped[VisualSkipReason.ASSET_MISSING.value] += 1
+                telemetry.record_chunk(
+                    tenant_id,
+                    pre_degraded=plan.pre_degraded,
+                    no_context=not plan.has_context,
+                    skip_reason=VisualSkipReason.ASSET_MISSING.value,
+                )
                 enriched.append(chunk)
                 continue
 
-            call_started = time.perf_counter()
+            guard.check_before_inference(tenant_id)
+
             cache_key: VisualEnrichmentCacheKey | None = None
             cached: dict[str, object] | None = None
-            if self._visual_cache is not None and plan.visual_kind is not None:
+            if self._visual_cache is not None:
                 try:
                     cache_key = VisualEnrichmentCacheKey(
-                        tenant_id=str(getattr(self._settings, "tenant_id", "default")),
+                        tenant_id=tenant_id,
                         asset_sha256=compute_file_sha256(asset_path),
                         policy_version=enrichment_policy.VLM_ENRICHMENT_POLICY_VERSION,
                         transform_version=enrichment_policy.VISUAL_TRANSFORM_VERSION,
@@ -134,81 +141,83 @@ class IngestManualUseCase:
                     )
                     cached = self._visual_cache.get(cache_key)
                 except Exception:
-                    cache_lookup_failures += 1
-                    cache_misses += 1
+                    telemetry.record_cache_lookup_failure(tenant_id)
                     logger.warning(
                         "VISUAL_ENRICHMENT_CACHE | action=lookup_failed | reason=cache_error"
                     )
                 else:
-                    if cached is not None:
-                        cache_hits += 1
-                    else:
-                        cache_misses += 1
+                    if cached is None:
+                        telemetry.record_cache_miss(tenant_id)
             else:
-                cache_misses += 1
+                telemetry.record_cache_miss(tenant_id)
 
             try:
                 if cached is not None:
                     representation = cached
-                else:
-                    representation = enrich_visual_representation(
-                        llm_engine=self._llm_engine,
-                        image_path=asset_path,
-                        visual_kind=plan.visual_kind,
-                        image_title=str(chunk.metadata.get("image_title", "")),
-                        context_window=str(chunk.metadata.get("surrounding_text_context", "")),
+                    result_chunk = apply_visual_enrichment(chunk, representation)
+                    telemetry.record_reuse(tenant_id, (time.perf_counter() - call_started) * 1000)
+                    logger.info(
+                        "VISUAL_ENRICHMENT | kind=%s | source=cache | action=enriched | "
+                        "reason=none | elapsed_ms=%.1f",
+                        plan.visual_kind.value,
+                        (time.perf_counter() - call_started) * 1000,
                     )
-                    degraded_rep = bool(representation.get("degraded", False))
-                    if degraded_rep:
-                        cache_store_skipped_degraded += 1
-                    elif self._visual_cache is not None and cache_key is not None:
-                        try:
-                            self._visual_cache.put(cache_key, representation)
-                        except Exception:
-                            cache_store_failures += 1
-                            logger.warning(
-                                "VISUAL_ENRICHMENT_CACHE | action=store_failed | reason=cache_error"
-                            )
-                result_chunk = apply_visual_enrichment(chunk, representation)
+                    enriched.append(result_chunk)
+                    continue
+
+                representation = enrich_visual_representation(
+                    llm_engine=self._llm_engine,
+                    image_path=asset_path,
+                    visual_kind=plan.visual_kind,
+                    image_title=str(chunk.metadata.get("image_title", "")),
+                    context_window=str(chunk.metadata.get("surrounding_text_context", "")),
+                )
+                latency_ms = (time.perf_counter() - call_started) * 1000
                 degraded = bool(representation.get("degraded", False))
                 reason_code = (
                     str(representation.get("degradation_reason") or "vlm_error")
                     if degraded
                     else "none"
                 )
+                tripped = guard.record_outcome(tenant_id, degraded, reason_code)
+                telemetry.record_inference(
+                    tenant_id,
+                    latency_ms,
+                    degraded=degraded,
+                    reason_code=reason_code,
+                )
                 if degraded:
-                    degraded_count += 1
-                    degrade_reasons[reason_code] += 1
-                    if reason_code in {"vlm_unavailable", "vlm_timeout", "vision_unsupported"}:
-                        consecutive_unavailable += 1
-                    else:
-                        consecutive_unavailable = 0
-                else:
-                    enriched_count += 1
-                    consecutive_unavailable = 0
+                    telemetry.record_cache_store_skipped_degraded(tenant_id)
+                elif self._visual_cache is not None and cache_key is not None:
+                    try:
+                        self._visual_cache.put(cache_key, representation)
+                    except Exception:
+                        telemetry.record_cache_store_failure(tenant_id)
+                        logger.warning(
+                            "VISUAL_ENRICHMENT_CACHE | action=store_failed | reason=cache_error"
+                        )
+                result_chunk = apply_visual_enrichment(chunk, representation)
                 logger.info(
-                    "VISUAL_ENRICHMENT | kind=%s | action=%s | reason=%s | elapsed_ms=%.1f",
+                    "VISUAL_ENRICHMENT | kind=%s | source=vlm | action=%s | reason=%s | "
+                    "elapsed_ms=%.1f",
                     plan.visual_kind.value,
                     "degraded" if degraded else "enriched",
                     reason_code,
-                    (time.perf_counter() - call_started) * 1000,
+                    latency_ms,
                 )
                 enriched.append(result_chunk)
-                if consecutive_unavailable >= max_consecutive_unavailable:
+                if tripped:
                     logger.warning(
                         "VISUAL_ENRICHMENT | action=aborted | reason=sustained_vlm_unavailable | "
-                        "consecutive=%d",
-                        consecutive_unavailable,
+                        "scope=batch"
                     )
-                    raise LLMInferenceError(
-                        "Ingesta bloqueada: el servicio de visión no está disponible de forma "
-                        "sostenida durante el enriquecimiento VLM. No se indexó un corpus "
-                        "parcialmente enriquecido."
-                    )
+                    raise LLMInferenceError(SAFE_ABORT_MESSAGE)
             except LLMInferenceError:
                 raise
             except Exception:
-                skipped[VisualSkipReason.UNEXPECTED_ERROR.value] += 1
+                telemetry.record_chunk(
+                    tenant_id, skip_reason=VisualSkipReason.UNEXPECTED_ERROR.value
+                )
                 logger.warning(
                     "VISUAL_ENRICHMENT | kind=%s | action=skipped | reason=unexpected_error | "
                     "elapsed_ms=%.1f",
@@ -217,37 +226,20 @@ class IngestManualUseCase:
                 )
                 enriched.append(chunk)
 
-        logger.info(
-            "VISUAL_ENRICHMENT_SUMMARY | chunks=%d | eligible=%d | enriched=%d | "
-            "degraded=%d | omitted=%d | reasons=%s | degrade_reasons=%s | "
-            "pre_degraded=%d | no_context=%d | cache_hits=%d | cache_misses=%d | "
-            "cache_store_skipped_degraded=%d | cache_lookup_failures=%d | "
-            "cache_store_failures=%d | elapsed_ms=%.1f",
-            len(chunks),
-            enriched_count + degraded_count,
-            enriched_count,
-            degraded_count,
-            sum(skipped.values()),
-            _render_counts(skipped),
-            _render_counts(degrade_reasons),
-            pre_degraded_count,
-            no_context_count,
-            cache_hits,
-            cache_misses,
-            cache_store_skipped_degraded,
-            cache_lookup_failures,
-            cache_store_failures,
-            (time.perf_counter() - started) * 1000,
-        )
         return enriched
 
     def _process_file(
-        self, path_str: str, file_hash: str
+        self,
+        path_str: str,
+        file_hash: str,
+        *,
+        guard: VisualEnrichmentGuard,
+        telemetry: VisualEnrichmentTelemetry,
     ) -> tuple[str, list[ManualChunk], int, int]:
         images_count = 0
         try:
             chunks = self._extractor.extract_chunks(path_str, file_hash=file_hash)
-            chunks = self._enrich_visual_chunks(chunks)
+            chunks = self._enrich_visual_chunks(chunks, guard=guard, telemetry=telemetry)
             for c in chunks:
                 try:
                     if not c.is_visual:
@@ -316,6 +308,10 @@ class IngestManualUseCase:
         upsert_seconds = 0.0
         embedded_chars = 0
         lock = Lock()
+        tenant_id = str(getattr(self._settings, "tenant_id", "default"))
+        guard = self._visual_guard if self._visual_guard is not None else VisualEnrichmentGuard()
+        telemetry = VisualEnrichmentTelemetry()
+        reference_inference_ms = self._reference_inference_ms.get(tenant_id, 0.0)
 
         all_chunks: list[ManualChunk] = []
         file_success: dict[str, bool] = {}
@@ -424,35 +420,59 @@ class IngestManualUseCase:
                 max_workers,
             )
             extract_started = time.perf_counter()
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                futures = {
-                    executor.submit(self._process_file, p, file_hashes[p]): p
-                    for p in paths_to_process
-                }
-                for fut in as_completed(futures):
-                    path_str = futures[fut]
-                    try:
-                        path_res, chunks, c_count, i_count = fut.result()
-                        with lock:
-                            file_success[path_res] = True
-                            if chunks:
-                                all_chunks.extend(chunks)
-                            total_images += i_count
-                        logger.info(
-                            "INGEST_EXTRACT | source=%s | chunks=%d",
-                            os.path.basename(path_res),
-                            c_count,
-                        )
-                    except LLMInferenceError:
-                        for pending in futures:
-                            pending.cancel()
-                        raise
-                    except Exception:
-                        with lock:
-                            file_success[path_str] = False
-                            failed_files.append(path_str)
-                            controlled_exceptions += 1
-                        continue
+            try:
+                with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                    futures = {
+                        executor.submit(
+                            self._process_file, p, file_hashes[p], guard=guard, telemetry=telemetry
+                        ): p
+                        for p in paths_to_process
+                    }
+                    for fut in as_completed(futures):
+                        path_str = futures[fut]
+                        try:
+                            path_res, chunks, c_count, i_count = fut.result()
+                            with lock:
+                                file_success[path_res] = True
+                                if chunks:
+                                    all_chunks.extend(chunks)
+                                total_images += i_count
+                            logger.info(
+                                "INGEST_EXTRACT | source=%s | chunks=%d",
+                                os.path.basename(path_res),
+                                c_count,
+                            )
+                        except LLMInferenceError:
+                            for pending in futures:
+                                pending.cancel()
+                            raise
+                        except Exception:
+                            with lock:
+                                file_success[path_str] = False
+                                failed_files.append(path_str)
+                                controlled_exceptions += 1
+                            continue
+            except LLMInferenceError:
+                logger.info(
+                    telemetry.render_summary(
+                        tenant_id,
+                        action="aborted",
+                        elapsed_ms=(time.perf_counter() - extract_started) * 1000,
+                        reference_inference_ms=reference_inference_ms,
+                    )
+                )
+                raise
+            logger.info(
+                telemetry.render_summary(
+                    tenant_id,
+                    action="completed",
+                    elapsed_ms=(time.perf_counter() - extract_started) * 1000,
+                    reference_inference_ms=reference_inference_ms,
+                )
+            )
+            observed = telemetry.effective_inference_ms(tenant_id)
+            if observed is not None:
+                self._reference_inference_ms[tenant_id] = observed
             extract_seconds = time.perf_counter() - extract_started
 
         visual_chunks = sum(1 for chunk in all_chunks if chunk.is_visual)

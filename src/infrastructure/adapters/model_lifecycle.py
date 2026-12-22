@@ -11,6 +11,7 @@ from __future__ import annotations
 import gc
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -65,19 +66,25 @@ class ModelLifecycleManager:
             yield
             return
 
+        started = time.perf_counter()
         with self._lock:
             previous_role = self._active_role
             previous_model = self._active_model
+            lock_wait_ms = (time.perf_counter() - started) * 1000.0
             if previous_role and previous_role != role and self._unload_on_switch:
+                release_started = time.perf_counter()
+                self._release_hook(previous_role)
+                release_ms = (time.perf_counter() - release_started) * 1000.0
                 logger.info(
                     "MODEL_LIFECYCLE | action=role_switch | from=%s | to=%s | "
-                    "from_model=%s | to_model=%s",
+                    "from_model=%s | to_model=%s | lock_wait_ms=%.1f | release_ms=%.1f",
                     previous_role,
                     role,
                     previous_model,
                     model_name,
+                    lock_wait_ms,
+                    release_ms,
                 )
-                self._release_hook(previous_role)
             self._active_role = role
             self._active_model = model_name
             try:

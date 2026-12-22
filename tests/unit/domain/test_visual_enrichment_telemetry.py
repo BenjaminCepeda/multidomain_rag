@@ -165,3 +165,44 @@ def test_p2_identity_checkpoint_and_hygiene_counters_in_summary() -> None:
     assert "artifacts_cleaned=2" in summary
     assert "artifact_cleanup_failures=1" in summary
     assert "accounting=square" in summary
+
+
+def test_transport_breakdown_and_checkpoint_consolidation_keep_accounting_square() -> None:
+    telemetry = VisualEnrichmentTelemetry()
+    telemetry.record_chunk("t1", eligible=True)
+    telemetry.record_cache_miss("t1")
+    telemetry.record_inference("t1", 1200.0, degraded=False, reason_code="none")
+    telemetry.record_vlm_breakdown(
+        "t1",
+        queue_ms=200.0,
+        role_activation_ms=300.0,
+        transport_ms=650.0,
+    )
+    telemetry.record_window_committed("t1")
+    telemetry.record_checkpoint("t1")
+    telemetry.record_checkpoint_consolidation("t1", 45.5)
+
+    summary = telemetry.render_summary("t1", action="completed", elapsed_ms=1300.0)
+
+    assert "queue_ms=200.0" in summary
+    assert "role_ms=300.0" in summary
+    assert "transport_ms=650.0" in summary
+    assert "checkpoint_ms=45.5" in summary
+    assert "windows_committed=1" in summary
+    assert "checkpoints=1" in summary
+    assert "accounting=square" in summary
+    assert "unaccounted=0" in summary
+
+
+def test_transport_breakdown_is_tenant_partitioned() -> None:
+    telemetry = VisualEnrichmentTelemetry()
+    telemetry.record_vlm_breakdown(
+        "tenant-a", queue_ms=10.0, role_activation_ms=20.0, transport_ms=30.0
+    )
+
+    assert "queue_ms=10.0" in telemetry.render_summary(
+        "tenant-a", action="completed", elapsed_ms=0.0
+    )
+    assert "queue_ms=0.0" in telemetry.render_summary(
+        "tenant-b", action="completed", elapsed_ms=0.0
+    )

@@ -36,6 +36,10 @@ class VisualEnrichmentMetrics:
     reuse_ms: float = 0.0
     inference_ms: float = 0.0
     degraded_ms: float = 0.0
+    queue_ms: float = 0.0
+    role_ms: float = 0.0
+    transport_ms: float = 0.0
+    checkpoint_ms: float = 0.0
     eligible_omitted: int = 0
     aborted_pending: int = 0
     cooldown_events: int = 0
@@ -88,7 +92,10 @@ class VisualEnrichmentMetrics:
             f"cache_lookup_failures={self.cache_lookup_failures} | "
             f"cache_store_failures={self.cache_store_failures} | "
             f"reuse_ms={self.reuse_ms:.1f} | inference_ms={self.inference_ms:.1f} | "
-            f"degraded_ms={self.degraded_ms:.1f} | reuse_saved_ms={reuse_saved_ms:.1f} | "
+            f"degraded_ms={self.degraded_ms:.1f} | queue_ms={self.queue_ms:.1f} | "
+            f"role_ms={self.role_ms:.1f} | transport_ms={self.transport_ms:.1f} | "
+            f"checkpoint_ms={self.checkpoint_ms:.1f} | "
+            f"reuse_saved_ms={reuse_saved_ms:.1f} | "
             f"reference_inference_ms={mean_inference_ms:.1f} | "
             f"eligible_omitted={self.eligible_omitted} | aborted_pending={aborted_pending} | "
             f"accounting={accounting} | "
@@ -231,6 +238,26 @@ class VisualEnrichmentTelemetry:
             else:
                 m.inferred += 1
                 m.inference_ms += latency_ms
+
+    def record_vlm_breakdown(
+        self,
+        tenant_id: str,
+        *,
+        queue_ms: float = 0.0,
+        role_activation_ms: float = 0.0,
+        transport_ms: float = 0.0,
+    ) -> None:
+        """Accumulate Zero-Log sub-spans of one serialized VLM call (no counters)."""
+        with self._lock:
+            m = self._metrics(tenant_id)
+            m.queue_ms += max(0.0, queue_ms)
+            m.role_ms += max(0.0, role_activation_ms)
+            m.transport_ms += max(0.0, transport_ms)
+
+    def record_checkpoint_consolidation(self, tenant_id: str, duration_ms: float) -> None:
+        """Accumulate the wall time spent consolidating one window checkpoint."""
+        with self._lock:
+            self._metrics(tenant_id).checkpoint_ms += max(0.0, duration_ms)
 
     def render_summary(
         self,

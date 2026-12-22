@@ -51,7 +51,14 @@ class CooldownDecision:
 
 
 class VisualEnrichmentPacer:
-    """Thread-safe, tenant-partitioned moving average and bounded cooldown state."""
+    """Thread-safe, tenant-partitioned moving average and bounded cooldown state.
+
+    When the per-batch budget is exhausted, :meth:`acquire` reports
+    ``cooldown_budget_exhausted`` with no wait: adaptive pacing stops for the
+    rest of the batch and only the serialized VLM guard (semaphore 1 plus heavy
+    model mutual exclusion) remains as containment. That bound is an
+    escalation input for P3, never an abort condition.
+    """
 
     def __init__(
         self,

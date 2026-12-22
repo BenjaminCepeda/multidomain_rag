@@ -207,3 +207,21 @@ Reglas:
 - La caché no altera `ILLMEngine`, ni la composición principal, ni el preflight/abort fail-fast.
 
 Telemetría cerrada (resumen de enriquecimiento): `cache_hits`, `cache_misses`, `cache_store_skipped_degraded`, `cache_lookup_failures`, `cache_store_failures`.
+
+### 10.10 Contrato de guarda de disponibilidad VLM y telemetría de repetición/ahorro (P0, v1.0.0)
+
+Servicios puros de dominio, sin dependencias de transporte, archivos, MaaS ni infraestructura:
+- `src/domain/services/visual_enrichment_guard.py` (`VisualEnrichmentGuard`): máquina de estados de indisponibilidad sostenida, particionada por `tenant_id` (`dict[str, int]` protegido por `Lock`).
+  - `UNAVAILABLE_REASONS = frozenset({"vlm_unavailable", "vlm_timeout", "vision_unsupported"})`.
+  - `record_outcome(tenant_id, degraded, reason_code) -> bool`: incrementa la racha solo si `degraded` y `reason_code in UNAVAILABLE_REASONS`; cualquier inferencia efectiva no degradada o motivo no de indisponibilidad reinicia la racha a 0. Devuelve `True` cuando la racha alcanza `max_consecutive_unavailable` (default 2).
+  - `is_blocked(tenant_id) -> bool`: `True` si la racha del inquilino alcanzó el umbral; bloquea nuevas inferencias para ese tenant sin afectar a otros.
+  - `check_before_inference(tenant_id) -> None`: lanza `LLMInferenceError` seguro si bloqueado; se invoca **antes** de abrir ventanas de espera VLM.
+  - **Neutralidad de la reutilización:** los hits de caché no incrementan ni reinician la racha (no contaminan el estado de indisponibilidad).
+- `src/domain/services/visual_enrichment_telemetry.py` (`VisualEnrichmentTelemetry`): contadores cerrados y latencias acumuladas por tenant/lote, thread-safe.
+  - Contadores: `chunks`, `eligible`, `reused`, `inferred`, `degraded`, `omitted`, `skipped_reasons`, `degrade_reasons`, `pre_degraded`, `no_context`, `cache_hits`, `cache_misses`, `cache_store_skipped_degraded`, `cache_lookup_failures`, `cache_store_failures`, `vlm_calls`.
+  - Latencias (ms): `reuse_ms` (tiempo real de resolución por caché), `inference_ms` (inferencias efectivas no degradadas), `degraded_ms` (intentos degradados), `reuse_saved_ms` (ahorro estimado = `reused * mean_inference_ms`, usando la media de inferencias efectivas del lote o, si el lote fue 100% caliente, la media observada en corridas previas del mismo inquilino; 0 si no existe referencia), `reference_inference_ms` (base del estimado), `elapsed_ms`.
+  - `enriched` = `reused + inferred` (nunca incluye degradados). `reused` y `inferred` son excluyentes y auditables por separado.
+  - `render_summary(action)` produce una única línea `VISUAL_ENRICHMENT_SUMMARY | action=completed|aborted | ...` con taxonomía cerrada y Zero-Log: sin rutas, hashes, prompts, endpoints, IDs de modelo ni contenido documental.
+
+Fronteras: no se amplía `ILLMEngine`, `IVisualEnrichmentCache` ni `CompositionRoot`. El caso de uso solo coordina plan → caché → guarda → inferencia → telemetría.
+

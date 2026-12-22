@@ -89,16 +89,16 @@ El Arquitecto fue consultado antes de continuar porque la brecha entra en tensi�
 
 Este nodo se actualizará en la rama que cierre D-01; la matriz [[.ai-wiki/00-spec-matrix]] debe reflejar el nuevo resultado en la misma iteración.
 
-## 7. Estado vigente (Fase 1 caché visual, rama `feat/visual-enrichment-cache`)
+## 7. Estado vigente (estabilización P0, rama `fix/visual-enrichment-p0-stabilization`)
 
 Las secciones 2–6 documentan la línea base histórica. Estado tras preflight de roles y estado de servicio pasivo:
 
 | Compuerta | Resultado | Evidencia |
 |---|---|---|
 | `uv run --no-sync ruff check .` | ✅ | `All checks passed!` |
-| `uv run --no-sync ruff format --check .` | ✅ | `105 files already formatted` |
-| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 55 source files` |
-| `uv run --no-sync python -m pytest -q` | ✅ | `252 passed, 6 warnings`, cobertura **83.71% >= 80%** |
+| `uv run --no-sync ruff format --check .` | ✅ | `111 files already formatted` |
+| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 57 source files` |
+| `uv run --no-sync python -m pytest -q` | ✅ | `264 passed, 6 warnings`, cobertura **84.19% >= 80%** |
 | `just gate` | ✅ | `Gate estructural completo en verde.` |
 
-Cobertura nueva: `service_status`, `UIStatePresenter`, preflight/abort fail-fast VLM, cap de workers, y Fase 1 caché determinista (`IVisualEnrichmentCache`, `InMemoryVisualEnrichmentCache`, `test_ingest_manual_cache.py`): reutilización intra-lote/entre corridas, invalidación por versión de política y transformación, bloqueo de estados degradados, aislamiento por tenant, degradación segura ante fallo de caché, compatibilidad con corte temprano y resumen con contadores cerrados. Sin Qdrant/LM Studio reales.
+Cobertura nueva: `service_status`, `UIStatePresenter`, preflight/abort fail-fast VLM, cap de workers, estabilización P0 (`VisualEnrichmentGuard`, `VisualEnrichmentTelemetry`, aborto global sin persistencia parcial, ahorro latencial y zero-leak; ver [[.ai-wiki/spec-phase1-p0-audit]]) y Fase 1 caché determinista (`IVisualEnrichmentCache`, `InMemoryVisualEnrichmentCache`, `test_ingest_manual_cache.py`): reutilización intra-lote/entre corridas, invalidación por versión de política y transformación, bloqueo de estados degradados, aislamiento por tenant, degradación segura ante fallo de caché, compatibilidad con corte temprano y resumen con contadores cerrados. Sin Qdrant/LM Studio reales.

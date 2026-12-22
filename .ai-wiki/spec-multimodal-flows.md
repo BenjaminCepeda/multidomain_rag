@@ -145,3 +145,12 @@ Se corrige la omisión opaca detectada en la revisión: el estado preliminar del
 - Fallos de caché (lectura/escritura): degradación segura a miss/no-store con log controlado; la ingesta continúa.
 - Mantiene preflight de roles, cap de 1 worker con VLM habilitado, exclusión mutua de modelos y abort fail-fast por indisponibilidad sostenida. La caché no enmascara fallos críticos de inferencia.
 - Aislamiento por tenant: la clave incluye `tenant_id`; no hay reutilización cruzada.
+
+### 8.9 Estabilización P0: corte temprano de lote y ahorro auditable (v1.0.0)
+
+- La racha de indisponibilidad VLM es **única por inquilino y lote** (no por documento) y se actualiza **solo** con resultados de inferencia efectiva: los hits de caché son neutrales (ni la reinician ni la agravan). Así se evita quemar ventanas de espera en piezas no cacheadas tras una indisponibilidad sostenida.
+- Antes de cada llamada VLM se consulta la guarda (`check_before_inference`). Al alcanzar el umbral de racha, la ingesta aborta fail-fast con `LLMInferenceError` seguro, cancela el resto del lote y **no persiste ningún lote parcialmente enriquecido**; el alcance del aborto es el lote completo, no un solo archivo.
+- Se emite **un único** `VISUAL_ENRICHMENT_SUMMARY` agregado por ejecución, incluso en la ruta de aborto (`action=aborted`), distinguiendo `reused` (reutilización), `inferred` (inferencia VLM efectiva), `degraded` (fallos/estados degradados, nunca contados como enriquecimiento), `vlm_calls`, latencias acumuladas (`reuse_ms`, `inference_ms`, `degraded_ms`) y ahorro estimado (`reuse_saved_ms`).
+- Cada traza `VISUAL_ENRICHMENT` incluye `source=cache|vlm` para auditar la resolución de cada activo sin exponer datos sensibles.
+- Aislamiento por `tenant_id` tanto en caché como en guarda y telemetría; sin contaminación cruzada de rachas ni estados.
+

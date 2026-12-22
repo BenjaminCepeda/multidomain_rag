@@ -27,7 +27,7 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 | Lint | `uv run --no-sync ruff check .` | ✅ `All checks passed!` |
 | Formato | `uv run --no-sync ruff format --check .` | ✅ `ruff format --check` en verde |
 | Tipado | `uv run --no-sync python -m mypy` | ✅ `Success` (mypy estricto) |
-| Pruebas + cobertura | `uv run --no-sync python -m pytest -q` | ✅ **238/238 pruebas pasan**, cobertura **83.21% >= 80%** (estado vigente cierre v1.0.0; ver [[.ai-wiki/spec-testing-quality]] §7) |
+| Pruebas + cobertura | `uv run --no-sync python -m pytest -q` | ✅ **252/252 pruebas pasan**, cobertura **83.71% >= 80%** (estado vigente Fase 1 caché visual; ver [[.ai-wiki/spec-testing-quality]] §7) |
 
 Notas:
 - D-01 cerrada en `feat/test-coverage-80` (cobertura >=80%). Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
@@ -38,6 +38,7 @@ Notas:
 - Estado de compuertas al cierre de la revisión: `ruff` ✅ · `format` ✅ (98 archivos) · `mypy` ✅ (52 archivos fuente) · `pytest` ✅ (227/227, 83.34%) · `just gate` ✅.
 - Cierre v1.0.0 (SAD-03 §10.8, SAD-04 §8.7, SAD-07): estado de servicio con disponibilidad independiente por rol (pasiva, sin inferencia/cambio de rol), preflight fail-fast de ingesta cuando VLM habilitado y roles no disponibles/precheck fallido, y coherencia `queue_timeout >= vision_read_timeout` bajo concurrencia efectiva 1. Anclas: `src/domain/models/service_status.py`, `src/presentation/ui_state_presenter.py`, `src/application/use_cases/ingest_manual.py`.
 - Cierre v1.0.0 contención (SAD-03 §10.8, SAD-04 §8.7): abort fail-fast ante `vlm_unavailable`/`vlm_timeout`/`vision_unsupported` sostenidos durante enriquecimiento (sin corpus parcial) y cap de 1 worker de ingesta cuando VLM habilitado para evitar contención de cola sobre semáforo serial. Ancla: `IngestManualUseCase._enrich_visual_chunks`/`_effective_max_workers`.
+- Fase 1 caché visual (SAD-03 §10.9, SAD-04 §8.8): caché determinista de enriquecimiento visual desacoplada (nuevo puerto `IVisualEnrichmentCache`), particionada por tenant, versionada por identidad de activo derivado + política + transformación; no reutiliza estados degradados/no deterministas; fallos de caché degradan a miss con log controlado. Anclas: `src/domain/ports/visual_enrichment_cache.py`, `src/domain/services/visual_enrichment_policy.py`, `src/application/use_cases/ingest_manual.py`.
 
 ## 3. Regla de cambio
 
@@ -51,3 +52,5 @@ Notas:
 ## 4. Navegación
 
 [[.ai-wiki/spec-legacy-baseline]] · [[.ai-wiki/spec-architecture-target]] · [[.ai-wiki/spec-contracts-schemas]] · [[.ai-wiki/spec-multimodal-flows]] · [[.ai-wiki/spec-testing-quality]] · [[.ai-wiki/spec-technical-debt]] · [[.ai-wiki/spec-local-environment]] · [[.ai-wiki/spec-adr-observed]]
+
+- Validación empírica Fase 1 (`data/smoke_test`, 2 PDFs, 261 chunks, 119 elegibles, VLM stub sin latencia): corrida 1 `elapsed_s=3.77`, `vlm_calls=58`, `cache_hits=61`, `cache_misses=58`, `degraded=1` (0.84%), `cache_store_skipped_degraded=1`; corrida 2 `elapsed_s=3.81`, `vlm_calls=59` (58 hits + 1 reintento del degradado, no cacheado), `cache_hits=118`, `cache_misses=1`. Sin degradación por indisponibilidad; preflight, exclusión mutua y corte temprano preservados. Línea base previa sin caché: 119 llamadas VLM por corrida.

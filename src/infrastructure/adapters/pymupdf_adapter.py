@@ -24,6 +24,9 @@ from src.domain.services.visual_classifier import classify_visual
 from src.domain.services.visual_embedding import (
     build_visual_embedding_text as _build_visual_embedding_text,
 )
+from src.domain.services.visual_enrichment_policy import (
+    VISUAL_TRANSFORM_VERSION as VISION_TRANSFORM_VERSION,
+)
 from src.domain.services.visual_representation import build_visual_representation
 from src.infrastructure.config.settings import Settings
 
@@ -36,7 +39,6 @@ MAX_TITLE_CHARS = 140
 MAX_THEME_KEYWORDS = 8
 PROFILE_PAGE_LIMIT = 3
 CAPTION_MAX_CHARS = 90
-VISION_TRANSFORM_VERSION = 1
 
 type BlockInfo = tuple[float, float, float, float, str, int, int]
 

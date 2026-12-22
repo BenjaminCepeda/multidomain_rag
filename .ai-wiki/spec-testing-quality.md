@@ -89,16 +89,16 @@ El Arquitecto fue consultado antes de continuar porque la brecha entra en tensi�
 
 Este nodo se actualizará en la rama que cierre D-01; la matriz [[.ai-wiki/00-spec-matrix]] debe reflejar el nuevo resultado en la misma iteración.
 
-## 7. Estado vigente (cierre v1.0.0, rama `fix/service-status-role-precheck`)
+## 7. Estado vigente (Fase 1 caché visual, rama `feat/visual-enrichment-cache`)
 
 Las secciones 2–6 documentan la línea base histórica. Estado tras preflight de roles y estado de servicio pasivo:
 
 | Compuerta | Resultado | Evidencia |
 |---|---|---|
 | `uv run --no-sync ruff check .` | ✅ | `All checks passed!` |
-| `uv run --no-sync ruff format --check .` | ✅ | `101 files already formatted` |
-| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 53 source files` |
-| `uv run --no-sync python -m pytest -q` | ✅ | `241 passed, 6 warnings`, `TOTAL 3474 stmts / 576 miss`, cobertura **83.42% >= 80%** |
+| `uv run --no-sync ruff format --check .` | ✅ | `105 files already formatted` |
+| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 55 source files` |
+| `uv run --no-sync python -m pytest -q` | ✅ | `252 passed, 6 warnings`, cobertura **83.71% >= 80%** |
 | `just gate` | ✅ | `Gate estructural completo en verde.` |
 
-Cobertura nueva: `service_status` (contrato cerrado), `UIStatePresenter` (roles independientes sin fuga), preflight fail-fast de ingesta VLM, abort por indisponibilidad VLM sostenida durante enriquecimiento (sin corpus parcial), cap de workers a 1 con VLM habilitado, `LocalLLMAdapter.check_role_availability()` pasivo y coherencia de timeout de cola. Sin Qdrant/LM Studio reales.
+Cobertura nueva: `service_status`, `UIStatePresenter`, preflight/abort fail-fast VLM, cap de workers, y Fase 1 caché determinista (`IVisualEnrichmentCache`, `InMemoryVisualEnrichmentCache`, `test_ingest_manual_cache.py`): reutilización intra-lote/entre corridas, invalidación por versión de política y transformación, bloqueo de estados degradados, aislamiento por tenant, degradación segura ante fallo de caché, compatibilidad con corte temprano y resumen con contadores cerrados. Sin Qdrant/LM Studio reales.

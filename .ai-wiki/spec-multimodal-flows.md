@@ -137,3 +137,11 @@ Se corrige la omisión opaca detectada en la revisión: el estado preliminar del
 - Si el enriquecimiento VLM está desactivado, la ingesta conserva el flujo determinista y no realiza preflight de roles.
 - Taxonomía cerrada: disponibilidad por `RoleAvailabilityReason`; preflight de ingesta registra solo `INGEST_PREFLIGHT | action=blocked | reason=role_check_failed|roles_unavailable | text=<reason> | vision=<reason>`. Sin endpoints, rutas, secretos ni trazas del proveedor.
 - Contención/coherencia (v1.0.0): con VLM habilitado la ingesta usa 1 worker efectivo para evitar contención sobre el semáforo LLM serial; fallos VLM sostenidos (`vlm_unavailable`/`vlm_timeout`/`vision_unsupported` consecutivos) abortan la ingesta fail-fast (sin persistencia parcial). La cola de inferencia (`llm_queue_timeout_seconds`) permanece >= timeout de lectura de visión.
+
+### 8.8 Caché determinista de enriquecimiento visual (Fase 1, v1.0.0)
+
+- Antes de llamar al VLM para un visual elegible, `IngestManualUseCase` consulta `IVisualEnrichmentCache` con clave determinista (tenant + sha256 del artefacto canónico + versión de política + versión de transformación + tipo visual).
+- Hit: reutiliza la representación no degradada y cuenta `cache_hit`; no invoca VLM. Miss: invoca VLM; solo persiste en caché si la representación es no degradada; si es degradada/no determinista, no se almacena (`cache_store_skipped_degraded`).
+- Fallos de caché (lectura/escritura): degradación segura a miss/no-store con log controlado; la ingesta continúa.
+- Mantiene preflight de roles, cap de 1 worker con VLM habilitado, exclusión mutua de modelos y abort fail-fast por indisponibilidad sostenida. La caché no enmascara fallos críticos de inferencia.
+- Aislamiento por tenant: la clave incluye `tenant_id`; no hay reutilización cruzada.

@@ -108,17 +108,18 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Ítem | Estado |
 |---|---|
 | Compuertas `ruff`, `ruff format`, `mypy --strict` | ✅ En verde |
-| Pruebas | ✅ 264/264 casos pasan (unitarias + integración/E2E D-10) |
-| Cobertura | ✅ **84.19%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
+| Pruebas | ✅ 277/277 casos pasan (unitarias + integración/E2E D-10) |
+| Cobertura | ✅ **84.56%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
 | Pruebas de integración | ✅ E2E D-10 con dobles deterministas (sin Qdrant/LM Studio reales) |
 | CI | ❌ No hay workflows `.github/`; las compuertas se ejecutan localmente |
 | Políticas de ingesta / checkpointing | ❌ Declaradas en la SAD objetivo y en `Settings`, pero no implementadas |
 | TTS / audio al orquestador | ❌ No implementado |
-| Wiki / grafo `maas` | ✅ 9 nodos sincronizados; 0 enlaces colgantes y 0 nodos aislados (los ciclos son consecuencia de los wikilinks bidireccionales) |
+| Wiki / grafo `maas` | ✅ 11 nodos sincronizados; 0 enlaces colgantes y 0 nodos aislados (los ciclos son consecuencia de los wikilinks bidireccionales) |
 | Enriquecimiento VLM en ingesta | ⚙️ Opt-in con `INGEST_VLM_ENRICHMENT_ENABLED=true` (default `False`); usa modelo de visión configurado y exclusión mutua 32 GB. Cambiar el flag, el modelo o la versión de política (`1.1.0`) exige reingestar las fuentes |
 | Estado de servicio / preflight VLM | ✅ UI muestra disponibilidad independiente de roles texto/visión (consulta pasiva). Con VLM habilitado, la ingesta se bloquea fail-fast si falta un rol o falla la verificación previa |
 | Caché determinista de enriquecimiento visual | ✅ Reutilización por tenant + hash de activo derivado + versión de política/transformación; solo representaciones no degradadas; fallos de caché degradan a miss sin interrumpir la ingesta |
 | Estabilización P0 (corte temprano y ahorro auditable) | ✅ Racha de indisponibilidad global por lote/tenant actualizada solo por inferencia efectiva (reutilización neutral); resumen único `completed|aborted` con `reused`/`inferred`/`degraded` y `reuse_saved_ms`; aborto sin persistencia parcial |
+| Contención adaptativa P1 (Fase 2) | ✅ `INGEST_ADAPTIVE_COOLDOWN_*` (enabled, window, ratio, min_increase_ms, base_ms, max_ms, budget_ms): espera acotada calculada del incremento sobre el promedio móvil de inferencias efectivas por tenant antes de encadenar fallos; no sustituye el aborto global por indisponibilidad sostenida; cuadratura `accounting=square|mismatch` y ventanas acotadas/reanudables alineadas con `INGESTION_BATCH_SIZE_EXTENDED` |
 
 La decisión registrada para esta rama fue **documentar la brecha de cobertura sin tocar código, pruebas ni umbrales**.
 

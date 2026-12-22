@@ -225,3 +225,18 @@ Servicios puros de dominio, sin dependencias de transporte, archivos, MaaS ni in
 
 Fronteras: no se amplía `ILLMEngine`, `IVisualEnrichmentCache` ni `CompositionRoot`. El caso de uso solo coordina plan → caché → guarda → inferencia → telemetría.
 
+### 10.11 Contrato de contención adaptativa por tendencia de latencia y cuadratura contable (P1, v1.0.0)
+
+Servicios puros de dominio, sin dependencias de transporte, archivos, MaaS ni infraestructura:
+- `src/domain/services/visual_enrichment_pacer.py` (`VisualEnrichmentPacer`): estado de contención adaptativa y promedio móvil de **inferencias efectivas** por `tenant_id` (`deque` acotada, `Lock`).
+  - Excluye reutilizaciones de caché y resultados degradados/timeout: solo alimenta el promedio móvil una inferencia VLM no degradada.
+  - `record_effective_inference(tenant_id, latency_ms) -> CooldownDecision`: compara la latencia observada contra el promedio móvil **anterior**; si hay al menos 2 muestras, incremento `>= ingest_adaptive_cooldown_min_increase_ms` y `latency >= ingest_adaptive_cooldown_ratio * baseline`, emite `reason=latency_trend_elevated` con duración `min(max_ms, base_ms * min(2.0, latency / baseline))`. Sin tendencia: `reason=None`, `duration_ms=0.0`.
+  - `start_batch(tenant_id)`: reinicia el presupuesto agregado de enfriamiento del lote sin borrar el promedio móvil del inquilino (coherencia temporal entre ventanas/corridas).
+  - `acquire(tenant_id) -> tuple[str | None, float]`: consume la decisión pendiente, acota la espera al presupuesto restante del lote, duerme de forma controlada (`sleeper` inyectable, default `time.sleep`) y devuelve `(reason, duration_ms)`; si el presupuesto se agotó, devuelve `(None, 0.0)` y contabiliza `cooldown_budget_exhausted`.
+  - Taxonomía cerrada de motivo: `latency_trend_elevated`. Sin aborto propio: el corte global `scope=batch` ante indisponibilidad sostenida permanece en `VisualEnrichmentGuard`.
+- Extensión de `src/domain/services/visual_enrichment_telemetry.py`: `eligible_omitted`, `aborted_pending`, `cooldown_events`, `cooldown_ms`, `cooldown_reasons` (taxonomía cerrada), `cooldown_budget_exhausted`, `windows`, `window_size`, `accounting=square|mismatch` y `unaccounted`.
+  - **Cuadratura contable:** todo chunk `chunks` es `eligible` o `omitted` no elegible; todo chunk `eligible` se resuelve en exactamente uno de `reused`, `inferred`, `degraded` o `eligible_omitted`. `aborted_pending = max(0, eligible - (reused + inferred + degraded + eligible_omitted))` solo en `action=aborted` (0 en `completed`); `accounting=square` exige `eligible == reused + inferred + degraded + eligible_omitted + aborted_pending` y `chunks == eligible + omitted - eligible_omitted`; cualquier desviación publica `accounting=mismatch` con `unaccounted > 0`.
+- `Settings` (configuración, sin cambiar contratos de puertos): `ingest_adaptive_cooldown_enabled`, `_window`, `_ratio`, `_min_increase_ms`, `_base_ms`, `_max_ms`, `_budget_ms`. Alineación: una espera individual nunca supera `llm_queue_timeout_seconds` ni `ingest_adaptive_cooldown_max_ms`, y el total por lote está acotado por `_budget_ms`. Ventanas acotadas de procesamiento alineadas con `ingestion_batch_size_extended`.
+
+Fronteras: `ILLMEngine`, `IVisualEnrichmentCache` y `CompositionRoot` permanecen intactos. El caso de uso solo coordina plan → guarda → caché → enfriamiento → inferencia → telemetría → ventanas.
+

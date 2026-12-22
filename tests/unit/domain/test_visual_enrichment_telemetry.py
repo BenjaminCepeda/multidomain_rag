@@ -7,8 +7,8 @@ from src.domain.services.visual_enrichment_telemetry import VisualEnrichmentTele
 
 def test_summary_distinguishes_reused_inferred_and_degraded_with_savings() -> None:
     telemetry = VisualEnrichmentTelemetry()
-    telemetry.record_chunk("t1", pre_degraded=False, no_context=False)
-    telemetry.record_chunk("t1", eligible=True, pre_degraded=False, no_context=False)
+    for _ in range(4):
+        telemetry.record_chunk("t1", eligible=True, pre_degraded=False, no_context=False)
     telemetry.record_cache_miss("t1")
     telemetry.record_inference("t1", 100.0, degraded=False, reason_code="none")
     telemetry.record_reuse("t1", 0.5)
@@ -19,7 +19,8 @@ def test_summary_distinguishes_reused_inferred_and_degraded_with_savings() -> No
 
     summary = telemetry.render_summary("t1", action="completed", elapsed_ms=161.0)
     assert "action=completed" in summary
-    assert "eligible=1" in summary
+    assert "eligible=4" in summary
+    assert "accounting=square" in summary
     assert "reused=2" in summary
     assert "inferred=1" in summary
     assert "degraded=1" in summary
@@ -71,3 +72,62 @@ def test_reference_inference_ms_used_when_run_is_fully_cached() -> None:
     )
     assert "reuse_saved_ms=25.0" in summary
     assert "reference_inference_ms=25.0" in summary
+
+
+def test_cooldown_reason_duration_and_square_accounting() -> None:
+    telemetry = VisualEnrichmentTelemetry()
+    telemetry.record_chunk("t1", eligible=True)  # 1 eligible
+    telemetry.record_cache_miss("t1")
+    telemetry.record_cooldown("t1", "latency_trend_elevated", 500.0)
+    telemetry.record_inference("t1", 120.0, degraded=False, reason_code="none")
+    telemetry.record_chunk("t1", eligible=True)  # 2 eligible
+    telemetry.record_cache_miss("t1")
+    telemetry.record_cooldown("t1", "latency_trend_elevated", 300.0)
+    telemetry.record_reuse("t1", 0.4)
+    telemetry.record_chunk("t1", eligible=True)  # 3rd eligible
+    telemetry.record_eligible_skip("t1", "asset_missing")
+    telemetry.record_chunk("t1", skip_reason="not_visual")
+    telemetry.record_cooldown_budget_exhausted("t1")
+
+    summary = telemetry.render_summary(
+        "t1", action="completed", elapsed_ms=920.4, windows=2, window_size=10
+    )
+    assert "eligible=3" in summary
+    assert "reused=1" in summary
+    assert "inferred=1" in summary
+    assert "degraded=0" in summary
+    assert "eligible_omitted=1" in summary
+    assert "accounting=square" in summary
+    assert "unaccounted=0" in summary
+    assert "cooldown_events=2" in summary
+    assert "cooldown_ms=800.0" in summary
+    assert "cooldown_reasons=latency_trend_elevated:2" in summary
+    assert "cooldown_budget_exhausted=1" in summary
+    assert "windows=2" in summary
+    assert "window_size=10" in summary
+    assert "t1" not in summary
+
+
+def test_mismatch_detected_when_eligible_not_fully_accounted() -> None:
+    telemetry = VisualEnrichmentTelemetry()
+    telemetry.record_chunk("t1", eligible=True)
+    telemetry.record_chunk("t1", eligible=True)
+    telemetry.record_inference("t1", 50.0, degraded=False, reason_code="none")
+    summary = telemetry.render_summary("t1", action="completed", elapsed_ms=50.0)
+    assert "accounting=mismatch" in summary
+    assert "unaccounted=1" in summary
+
+
+def test_aborted_pending_keeps_squareness_on_early_abort() -> None:
+    telemetry = VisualEnrichmentTelemetry()
+    telemetry.record_chunk("t1", eligible=True)
+    telemetry.record_chunk("t1", eligible=True)
+    telemetry.record_inference("t1", 80.0, degraded=True, reason_code="vlm_unavailable")
+    aborted = telemetry.render_summary("t1", action="aborted", elapsed_ms=80.0)
+    assert "eligible=2" in aborted
+    assert "degraded=1" in aborted
+    assert "aborted_pending=1" in aborted
+    assert "accounting=square" in aborted
+    assert "unaccounted=0" in aborted
+    completed = telemetry.render_summary("t1", action="completed", elapsed_ms=80.0)
+    assert "accounting=mismatch" in completed

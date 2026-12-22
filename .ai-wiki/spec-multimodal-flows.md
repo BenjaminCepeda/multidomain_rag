@@ -154,3 +154,12 @@ Se corrige la omisión opaca detectada en la revisión: el estado preliminar del
 - Cada traza `VISUAL_ENRICHMENT` incluye `source=cache|vlm` para auditar la resolución de cada activo sin exponer datos sensibles.
 - Aislamiento por `tenant_id` tanto en caché como en guarda y telemetría; sin contaminación cruzada de rachas ni estados.
 
+### 8.10 Fase 2 (P1): contención adaptativa, cuadratura y ventanas acotadas (v1.0.0)
+
+- **Contención adaptativa:** antes de abrir una ventana de espera VLM sobre un activo no cacheado, se consulta `VisualEnrichmentPacer.acquire`. El enfriamiento se calcula a partir del incremento de la última inferencia efectiva sobre el promedio móvil de inferencias efectivas del mismo inquilino (reutilizaciones y degradados excluidos), es controlado y acotado por espera individual y presupuesto agregado por lote, y **no reemplaza** el aborto global `scope=batch` de `VisualEnrichmentGuard` ante indisponibilidad sostenida.
+- **Orden de compuertas:** `plan` → guarda (`check_before_inference`, fail-fast antes de cualquier espera) → caché (reutilización nunca activa ni sufre enfriamiento) → enfriamiento (solo en miss) → inferencia → guarda (`record_outcome`) → pacer (`record_effective_inference` solo si no degradado) → telemetría.
+- **Cuadratura:** el resumen único `VISUAL_ENRICHMENT_SUMMARY` publica `accounting=square|mismatch` y `unaccounted`, auditando `eligible == reused + inferred + degraded + eligible_omitted + aborted_pending` y `chunks == eligible + omitted - eligible_omitted`. Se elimina el doble conteo de chunks elegibles con artefacto ausente o error inesperado (discrepancia menor detectada tras P0).
+- **Trazabilidad de contención:** `cooldown_events`, `cooldown_ms` (duración agregada), `cooldown_reasons` y `cooldown_budget_exhausted`, con taxonomía cerrada y Zero-Log; traza por activo `source=cache|vlm` y `action=cooldown` sin rutas, hashes, prompts ni identificadores.
+- **Ventanas acotadas/reanudables (SAD-02 §5.3/§5.7):** los archivos del lote se procesan en ventanas de tamaño `ingestion_batch_size_extended`, con persistencia diferida hasta que **todas** las ventanas concluyen sin aborto (sin índice parcialmente enriquecido). La reingesta reanuda sin re-enriquecimiento innecesario gracias a la caché determinista por inquilino y a la deduplicación por hash; los estados degradados nunca se cachean ni se persisten como enriquecidos.
+- **Aislamiento:** rachas, promedios móviles, presupuestos de enfriamiento, caché y telemetría particionados estrictamente por `tenant_id`.
+

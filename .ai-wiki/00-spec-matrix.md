@@ -14,6 +14,7 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 | SAD-07 | [[.ai-wiki/spec-local-environment]] | Ratificada | Entorno / estación local | Python 3.13, `uv`, LM Studio, Qdrant local, caché HF, ffmpeg y presupuestos de recursos | `.env`, `pyproject.toml`, `data/**`, `.qdrant_data/**` | Ejecución local |
 | SAD-08 | [[.ai-wiki/spec-adr-observed]] | Ratificada | Decisiones observadas | ADR/OBS derivados del código en ejecución y divergencias vs. SAD objetivo | `src/**` | Revisión arquitectónica |
 | SAD-09 | [[.ai-wiki/spec-phase1-p0-audit]] | Activada | Informe único de auditoría P0 | Estabilización Fase 1: trazabilidad de repetición/ahorro, corte temprano de lote y evidencia comparativa | `src/domain/services/visual_enrichment_guard.py`, `src/domain/services/visual_enrichment_telemetry.py`, `src/application/use_cases/ingest_manual.py` | `pytest`, `just gate`, `maas check`, evaluación comparativa |
+| SAD-10 | [[.ai-wiki/spec-phase2-p1-audit]] | Activada | Informe único de auditoría P1 | Fase 2: contención adaptativa por tendencia de latencia, cuadratura contable y ventanas acotadas/reanudables | `src/domain/services/visual_enrichment_pacer.py`, `src/domain/services/visual_enrichment_telemetry.py`, `src/application/use_cases/ingest_manual.py`, `src/infrastructure/config/settings.py` | `pytest`, `just gate`, `maas check`, evaluación comparativa |
 
 ## 1. Convención de enlaces
 
@@ -28,7 +29,7 @@ Matriz de trazabilidad obligatoria definida en `AGENTS.md`. Toda modificación d
 | Lint | `uv run --no-sync ruff check .` | ✅ `All checks passed!` |
 | Formato | `uv run --no-sync ruff format --check .` | ✅ `ruff format --check` en verde |
 | Tipado | `uv run --no-sync python -m mypy` | ✅ `Success` (mypy estricto) |
-| Pruebas + cobertura | `uv run --no-sync python -m pytest -q` | ✅ **264/264 pruebas pasan**, cobertura **84.19% >= 80%** (estado vigente estabilización P0; ver [[.ai-wiki/spec-testing-quality]] §7) |
+| Pruebas + cobertura | `uv run --no-sync python -m pytest -q` | ✅ **277/277 pruebas pasan**, cobertura **84.56% >= 80%** (estado vigente Fase 2 P1; ver [[.ai-wiki/spec-testing-quality]] §8 y [[.ai-wiki/spec-phase2-p1-audit]]) |
 
 Notas:
 - D-01 cerrada en `feat/test-coverage-80` (cobertura >=80%). Ver [[.ai-wiki/spec-testing-quality]] y [[.ai-wiki/spec-technical-debt]].
@@ -57,3 +58,5 @@ Notas:
 - Validación empírica Fase 1 (`data/smoke_test`, 2 PDFs, 261 chunks, 119 elegibles, VLM stub sin latencia): corrida 1 `elapsed_s=3.77`, `vlm_calls=58`, `cache_hits=61`, `cache_misses=58`, `degraded=1` (0.84%), `cache_store_skipped_degraded=1`; corrida 2 `elapsed_s=3.81`, `vlm_calls=59` (58 hits + 1 reintento del degradado, no cacheado), `cache_hits=118`, `cache_misses=1`. Sin degradación por indisponibilidad; preflight, exclusión mutua y corte temprano preservados. Línea base previa sin caché: 119 llamadas VLM por corrida.
 - Estabilización P0 (SAD-03 §10.10, SAD-04 §8.9, SAD-09): guarda de indisponibilidad por inquilino/lote con reutilización neutral, telemetría de repetición vs inferencia efectiva y ahorro estimado, resumen único agregado (incl. `action=aborted`) y aborto global sin persistencia parcial.
 - Informe único P0 (SAD-09): diagnóstico pre-P0, guarda por inquilino/lote con reutilización neutral, telemetría de repetición/inferencia/ahorro, resumen único `completed|aborted` y evidencia comparativa (degradaciones, ahorro, latencia, corte temprano sin persistencia parcial).
+- Fase 2 (P1, SAD-03 §10.11, SAD-04 §8.10, SAD-10): `VisualEnrichmentPacer` (promedio móvil por tenant de inferencias efectivas, enfriamiento acotado por incremento observado, presupuesto por lote), cuadratura contable `accounting=square|mismatch`, telemetría de motivo/duración de enfriamiento y ventanas acotadas alineadas con `ingestion_batch_size_extended`.
+- Cierre Fase 2 (P1, SAD-03 §10.11, SAD-04 §8.10, SAD-10, [[.ai-wiki/spec-phase2-p1-audit]]): `VisualEnrichmentPacer` con promedio móvil por tenant de inferencias efectivas y enfriamiento acotado antes de fallos ciegos; cuadratura contable `accounting=square|mismatch` con `aborted_pending` y telemetría de motivo/duración; ventanas acotadas alineadas con `ingestion_batch_size_extended` con persistencia diferida y reanudación sin re-enriquecimiento; evaluación comparativa P0 vs P1 sobre `data/smoke_test`. Compuertas: 277/277, 84.56%.

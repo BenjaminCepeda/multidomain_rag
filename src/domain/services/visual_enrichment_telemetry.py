@@ -41,6 +41,14 @@ class VisualEnrichmentMetrics:
     cooldown_events: int = 0
     cooldown_ms: float = 0.0
     cooldown_budget_exhausted: int = 0
+    dedup_collapsed: int = 0
+    policy_overrides: int = 0
+    dispatch_unique: int = 0
+    windows_committed: int = 0
+    windows_quarantined: int = 0
+    checkpoints: int = 0
+    artifacts_cleaned: int = 0
+    artifact_cleanup_failures: int = 0
     skipped: Counter[str] = field(default_factory=Counter)
     degrade_reasons: Counter[str] = field(default_factory=Counter)
     cooldown_reasons: Counter[str] = field(default_factory=Counter)
@@ -53,6 +61,8 @@ class VisualEnrichmentMetrics:
         reference_inference_ms: float = 0.0,
         windows: int = 0,
         window_size: int = 0,
+        run_id: str = "",
+        baseline: str = "insufficient",
     ) -> str:
         enriched = self.reused + self.inferred
         mean_inference_ms = (
@@ -86,7 +96,14 @@ class VisualEnrichmentMetrics:
             f"cooldown_ms={self.cooldown_ms:.1f} | "
             f"cooldown_reasons={_render_counts(self.cooldown_reasons)} | "
             f"cooldown_budget_exhausted={self.cooldown_budget_exhausted} | "
-            f"windows={windows} | window_size={window_size} | elapsed_ms={elapsed_ms:.1f}"
+            f"windows={windows} | window_size={window_size} | "
+            f"windows_committed={self.windows_committed} | "
+            f"windows_quarantined={self.windows_quarantined} | checkpoints={self.checkpoints} | "
+            f"dispatch_unique={self.dispatch_unique} | dedup_collapsed={self.dedup_collapsed} | "
+            f"policy_overrides={self.policy_overrides} | "
+            f"artifacts_cleaned={self.artifacts_cleaned} | "
+            f"artifact_cleanup_failures={self.artifact_cleanup_failures} | "
+            f"run_id={run_id} | baseline={baseline} | elapsed_ms={elapsed_ms:.1f}"
         )
 
 
@@ -138,6 +155,38 @@ class VisualEnrichmentTelemetry:
     def record_cooldown_budget_exhausted(self, tenant_id: str) -> None:
         with self._lock:
             self._metrics(tenant_id).cooldown_budget_exhausted += 1
+
+    def record_dispatch_unique(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).dispatch_unique += 1
+
+    def record_dedup_collapsed(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).dedup_collapsed += 1
+
+    def record_policy_override(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).policy_overrides += 1
+
+    def record_window_committed(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).windows_committed += 1
+
+    def record_window_quarantined(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).windows_quarantined += 1
+
+    def record_checkpoint(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).checkpoints += 1
+
+    def record_artifacts_cleaned(self, tenant_id: str, count: int) -> None:
+        with self._lock:
+            self._metrics(tenant_id).artifacts_cleaned += count
+
+    def record_artifact_cleanup_failure(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).artifact_cleanup_failures += 1
 
     def record_cache_miss(self, tenant_id: str) -> None:
         with self._lock:
@@ -192,6 +241,8 @@ class VisualEnrichmentTelemetry:
         reference_inference_ms: float = 0.0,
         windows: int = 0,
         window_size: int = 0,
+        run_id: str = "",
+        baseline: str = "insufficient",
     ) -> str:
         with self._lock:
             metrics = self._metrics(tenant_id)
@@ -201,6 +252,8 @@ class VisualEnrichmentTelemetry:
                 reference_inference_ms=reference_inference_ms,
                 windows=windows,
                 window_size=window_size,
+                run_id=run_id,
+                baseline=baseline,
             )
 
     def effective_inference_ms(self, tenant_id: str) -> float | None:

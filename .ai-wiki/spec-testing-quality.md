@@ -114,3 +114,15 @@ Cobertura nueva: `service_status`, `UIStatePresenter`, preflight/abort fail-fast
 | `just gate` | ✅ | `Gate estructural completo en verde.` |
 
 Cobertura añadida en P1: `VisualEnrichmentPacer` (promedio móvil de inferencias efectivas, decisión acotada por incremento, presupuesto por lote, tenant isolation, inactividad con latencia estable), telemetría de cuadratura (`accounting=square|mismatch`, `unaccounted`, `aborted_pending`, motivos de enfriamiento de taxonomía cerrada) y orquestación de `IngestManualUseCase` (orden plan→guarda→caché→enfriamiento→inferencia→telemetría, `record_eligible_skip` sin doble conteo, prevalencia del aborto global `scope=batch`, ventanas acotadas y reanudación desde caché sin re-enriquecimiento). Informe único y evidencia comparativa en [[.ai-wiki/spec-phase2-p1-audit]].
+
+## 9. Estado vigente (Fase 2 P2, rama `feat/phase2-p2-resilience-identity-windows`)
+
+| Compuerta | Resultado | Evidencia |
+|---|---|---|
+| `uv run --no-sync ruff check .` | ✅ | `All checks passed!` |
+| `uv run --no-sync ruff format --check .` | ✅ | `119 files already formatted` |
+| `uv run --no-sync python -m mypy` | ✅ | `Success: no issues found in 59 source files` |
+| `uv run --no-sync python -m pytest -q` | ✅ | `292 passed, 6 warnings`, cobertura **85.17% >= 80%** |
+| `just gate` | ✅ | `Gate estructural completo en verde.` |
+
+Cobertura añadida en P2: identidad y admisión (`VisualEnrichmentAdmission`, `VisualEnrichmentCheckpoint`, `plan_artifact_cleanup` con `exclude` y hermetismo de raíz/symlinks), diagnóstico de salud del pacer (`baseline_status`, `abrupt_engine_drop`, calibración 33–43 s y tolerancia a jitter), contadores P2 de telemetría y orquestación de ventanas (`tests/unit/application/test_ingest_manual_p2.py`: unicidad de envío y colapso antes de inferir, `policy_override`, checkpoints con aborto tardío, cuarentena, limpieza protegida y `VISUAL_ENRICHMENT_DIAG` sin rutas). Informe único y evidencia comparativa P1 vs P2 en [[.ai-wiki/spec-phase2-p2-audit]].

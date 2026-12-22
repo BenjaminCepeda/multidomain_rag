@@ -104,3 +104,47 @@ def test_disabled_or_stable_latency_never_sleeps() -> None:
         assert pacer.record_effective_inference("t1", value).reason is None
     assert pacer.acquire("t1") == (None, 0.0)
     assert slept == []
+
+
+def test_recovered_abrupt_engine_drop_emits_bounded_wait_without_polluting_average() -> None:
+    slept: list[float] = []
+    pacer = VisualEnrichmentPacer(sleeper=slept.append)
+    assert pacer.baseline_status("t1") == "insufficient"
+    for _ in range(3):
+        pacer.record_effective_inference("t1", 20_000.0)
+    assert pacer.baseline_status("t1") == "ready"
+    baseline = pacer.moving_average("t1")
+    decision = pacer.record_degraded_outcome("t1", "vlm_timeout", 45_000.0)
+    assert decision.reason == "abrupt_engine_drop"
+    assert decision.duration_ms == 8_000.0
+    assert pacer.moving_average("t1") == baseline
+    assert pacer.acquire("t1") == ("abrupt_engine_drop", 8_000.0)
+    assert slept == [8.0]
+
+
+def test_effective_latency_trend_at_real_seconds_scale_and_tenant_isolation() -> None:
+    slept: list[float] = []
+    pacer = VisualEnrichmentPacer(sleeper=slept.append)
+    for _ in range(3):
+        pacer.record_effective_inference("tenant-a", 20_000.0)
+    decision = pacer.record_effective_inference("tenant-a", 40_000.0)
+    assert decision.reason == "latency_trend_elevated"
+    assert decision.duration_ms == 16_000.0
+    assert pacer.acquire("tenant-b") == (None, 0.0)
+    assert pacer.acquire("tenant-a") == ("latency_trend_elevated", 16_000.0)
+    assert slept == [16.0]
+
+
+def test_default_calibration_detects_33_to_43s_trend_but_ignores_small_jitter() -> None:
+    slept: list[float] = []
+    pacer = VisualEnrichmentPacer(sleeper=slept.append)
+    assert pacer.record_effective_inference("t1", 33_000.0).reason is None
+    assert pacer.record_effective_inference("t1", 35_000.0).reason is None
+    assert pacer.acquire("t1") == (None, 0.0)
+    decision = pacer.record_effective_inference("t1", 39_000.0)
+    assert decision.reason == "latency_trend_elevated"
+    assert pacer.baseline_status("t1") == "ready"
+    reason, duration = pacer.acquire("t1")
+    assert reason == "latency_trend_elevated"
+    assert 8_000.0 < duration <= 20_000.0
+    assert slept == [duration / 1000.0]

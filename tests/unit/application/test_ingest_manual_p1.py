@@ -254,8 +254,12 @@ def test_adaptive_cooldown_does_not_replace_batch_abort_on_sustained_outage(
     summary = _summary(caplog)
     assert vlm.calls == 2
     assert repo.upserted == []
-    assert slept == []
+    # P2: an abrupt engine drop schedules one bounded wait but never replaces the
+    # batch-scoped early abort owned by VisualEnrichmentGuard.
+    assert slept == [0.15]
     assert _field(summary, "action") == "aborted"
+    assert _field(summary, "cooldown_events") == "1"
+    assert "abrupt_engine_drop:1" in summary
     assert _field(summary, "accounting") == "square"
     assert any(
         "action=aborted | reason=sustained_vlm_unavailable | scope=batch" in r.message

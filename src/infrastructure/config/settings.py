@@ -117,3 +117,7 @@ class Settings(BaseSettings):
     log_level: str = Field(default="INFO")
     gradio_host: str = Field(default="127.0.0.1")
     gradio_port: int = Field(default=7860, ge=1, le=65535)
+    # --- Visual enrichment cache (auxiliary, tenant-isolated) ---
+    tenant_id: str = Field(default="default", min_length=1)
+    visual_enrichment_cache_enabled: bool = Field(default=True)
+    visual_enrichment_cache_dir: str = Field(default="data/cache/visual_enrichment")

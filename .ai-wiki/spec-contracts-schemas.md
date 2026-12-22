@@ -72,7 +72,7 @@ Prohibido registrar contenido de documentos, consultas, transcripciones, Base64 
 
 ## 9. Trazabilidad
 
-Los comentarios `Spec anchor: [[.ai-wiki/spec-contracts-schemas]]` en `src/domain/ports/**` y `src/domain/models/**` cierran el ciclo código → especificación. Los cambios de contrato requieren actualizar este nodo, [[.ai-wiki/spec-multimodal-flows]] y [[.ai-wiki/00-spec-matrix]] en la misma rama.
+Los comentarios `Spec anchor: [[.ai-wiki/spec-contracts-schemas]]` en `src/domain/ports/**`, `src/domain/models/**` y `src/domain/services/visual_enrichment_policy.py` (incl. `src/domain/ports/visual_enrichment_cache.py` y `src/domain/services/visual_enrichment_cache.py`, §10.9) cierran el ciclo código → especificación. Los cambios de contrato requieren actualizar este nodo, [[.ai-wiki/spec-multimodal-flows]] y [[.ai-wiki/00-spec-matrix]] en la misma rama.
 
 ## 10. Contratos esperados — acuerdos multimodales (2026-12-17, objetivo)
 
@@ -190,3 +190,20 @@ Códigos/campos adicionales (sin contenido sensible):
 - Códigos de degradación: `vision_model_unavailable`, `model_switch_failed`, `memory_budget_exceeded`, `visual_context_missing`, `table_structure_unreliable`, `formula_parse_low_confidence`, `decorative_skipped`.
 
 La telemetría sigue prohibiendo consultas, contenido documental, transcripciones, Base64 y rutas absolutas.
+
+### 10.9 Contrato de caché determinista de enriquecimiento visual (v1.0.0)
+
+Puerto de dominio nuevo (sin ampliar puertos existentes): `IVisualEnrichmentCache` (`src/domain/ports/visual_enrichment_cache.py`).
+- `get(key: VisualEnrichmentCacheKey) -> dict[str, object] | None`
+- `put(key: VisualEnrichmentCacheKey, value: dict[str, object]) -> None`
+
+`VisualEnrichmentCacheKey` (dominio, frozen): `tenant_id`, `asset_sha256` (identidad derivada del artefacto canónico), `policy_version`, `transform_version`, `visual_kind`. Sin rutas, secretos ni contenido documental.
+
+Reglas:
+- Partición obligatoria por `tenant_id` (aislamiento; sin reutilización cruzada).
+- Validez condicionada a identidad derivada del activo + `VLM_ENRICHMENT_POLICY_VERSION` + `VISUAL_TRANSFORM_VERSION`.
+- **No reutilizable/no almacenable**: resultados degradados o con razón `vlm_unavailable`, `vlm_timeout`, `vision_unsupported`, `vlm_empty_response`, `vlm_output_unparseable`, `vlm_error`, `formula_not_structured` u otro estado no determinista/degenerado. Solo se almacena representación VLM no degradada.
+- Fallo de almacenamiento/lectura de caché: tratar como miss, log controlado (`VISUAL_ENRICHMENT_CACHE | action=miss|store_failed|lookup_failed | reason=<closed>`), nunca interrumpe la ingesta ni expone detalles.
+- La caché no altera `ILLMEngine`, ni la composición principal, ni el preflight/abort fail-fast.
+
+Telemetría cerrada (resumen de enriquecimiento): `cache_hits`, `cache_misses`, `cache_store_skipped_degraded`, `cache_lookup_failures`, `cache_store_failures`.

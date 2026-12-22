@@ -16,11 +16,17 @@ from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
+from src.domain.ports.visual_enrichment_cache import (
+    IVisualEnrichmentCache,
+    VisualEnrichmentCacheKey,
+)
+from src.domain.services import visual_enrichment_policy as enrichment_policy
 from src.domain.services.file_fingerprint import compute_file_sha256
 from src.domain.services.visual_enrichment import (
     apply_visual_enrichment,
     enrich_visual_representation,
 )
+from src.domain.services.visual_enrichment_cache import InMemoryVisualEnrichmentCache
 from src.domain.services.visual_enrichment_policy import (
     VisualSkipReason,
     plan_visual_enrichment,
@@ -47,6 +53,7 @@ class IngestManualUseCase:
         embedding: IEmbeddingService,
         settings: Settings | None = None,
         llm_engine: ILLMEngine | None = None,
+        visual_enrichment_cache: IVisualEnrichmentCache | None = None,
     ) -> None:
         self._extractor: IDocumentExtractor = extractor
         self._repository: IVectorRepository = repository
@@ -54,6 +61,13 @@ class IngestManualUseCase:
         self._settings = settings or Settings()
         self._max_workers = int(getattr(self._settings, "ingest_max_workers", 4))
         self._llm_engine = llm_engine
+        self._visual_cache: IVisualEnrichmentCache | None = (
+            visual_enrichment_cache
+            if visual_enrichment_cache is not None
+            else InMemoryVisualEnrichmentCache()
+            if self._settings.visual_enrichment_cache_enabled
+            else None
+        )
 
     def _effective_max_workers(self) -> int:
         """Contain VLM contention: one file worker when serialized VLM is active."""
@@ -81,6 +95,11 @@ class IngestManualUseCase:
         no_context_count = 0
         consecutive_unavailable = 0
         max_consecutive_unavailable = 2
+        cache_hits = 0
+        cache_misses = 0
+        cache_store_skipped_degraded = 0
+        cache_lookup_failures = 0
+        cache_store_failures = 0
 
         for chunk in chunks:
             plan = plan_visual_enrichment(chunk)
@@ -102,14 +121,54 @@ class IngestManualUseCase:
                 continue
 
             call_started = time.perf_counter()
+            cache_key: VisualEnrichmentCacheKey | None = None
+            cached: dict[str, object] | None = None
+            if self._visual_cache is not None and plan.visual_kind is not None:
+                try:
+                    cache_key = VisualEnrichmentCacheKey(
+                        tenant_id=str(getattr(self._settings, "tenant_id", "default")),
+                        asset_sha256=compute_file_sha256(asset_path),
+                        policy_version=enrichment_policy.VLM_ENRICHMENT_POLICY_VERSION,
+                        transform_version=enrichment_policy.VISUAL_TRANSFORM_VERSION,
+                        visual_kind=plan.visual_kind.value,
+                    )
+                    cached = self._visual_cache.get(cache_key)
+                except Exception:
+                    cache_lookup_failures += 1
+                    cache_misses += 1
+                    logger.warning(
+                        "VISUAL_ENRICHMENT_CACHE | action=lookup_failed | reason=cache_error"
+                    )
+                else:
+                    if cached is not None:
+                        cache_hits += 1
+                    else:
+                        cache_misses += 1
+            else:
+                cache_misses += 1
+
             try:
-                representation = enrich_visual_representation(
-                    llm_engine=self._llm_engine,
-                    image_path=asset_path,
-                    visual_kind=plan.visual_kind,
-                    image_title=str(chunk.metadata.get("image_title", "")),
-                    context_window=str(chunk.metadata.get("surrounding_text_context", "")),
-                )
+                if cached is not None:
+                    representation = cached
+                else:
+                    representation = enrich_visual_representation(
+                        llm_engine=self._llm_engine,
+                        image_path=asset_path,
+                        visual_kind=plan.visual_kind,
+                        image_title=str(chunk.metadata.get("image_title", "")),
+                        context_window=str(chunk.metadata.get("surrounding_text_context", "")),
+                    )
+                    degraded_rep = bool(representation.get("degraded", False))
+                    if degraded_rep:
+                        cache_store_skipped_degraded += 1
+                    elif self._visual_cache is not None and cache_key is not None:
+                        try:
+                            self._visual_cache.put(cache_key, representation)
+                        except Exception:
+                            cache_store_failures += 1
+                            logger.warning(
+                                "VISUAL_ENRICHMENT_CACHE | action=store_failed | reason=cache_error"
+                            )
                 result_chunk = apply_visual_enrichment(chunk, representation)
                 degraded = bool(representation.get("degraded", False))
                 reason_code = (
@@ -161,7 +220,9 @@ class IngestManualUseCase:
         logger.info(
             "VISUAL_ENRICHMENT_SUMMARY | chunks=%d | eligible=%d | enriched=%d | "
             "degraded=%d | omitted=%d | reasons=%s | degrade_reasons=%s | "
-            "pre_degraded=%d | no_context=%d | elapsed_ms=%.1f",
+            "pre_degraded=%d | no_context=%d | cache_hits=%d | cache_misses=%d | "
+            "cache_store_skipped_degraded=%d | cache_lookup_failures=%d | "
+            "cache_store_failures=%d | elapsed_ms=%.1f",
             len(chunks),
             enriched_count + degraded_count,
             enriched_count,
@@ -171,6 +232,11 @@ class IngestManualUseCase:
             _render_counts(degrade_reasons),
             pre_degraded_count,
             no_context_count,
+            cache_hits,
+            cache_misses,
+            cache_store_skipped_degraded,
+            cache_lookup_failures,
+            cache_store_failures,
             (time.perf_counter() - started) * 1000,
         )
         return enriched

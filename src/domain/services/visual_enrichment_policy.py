@@ -19,6 +19,10 @@ from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES, VisualKind, 
 # Reindexing is required to invalidate chunks stamped with a previous version.
 VLM_ENRICHMENT_POLICY_VERSION = "1.1.0"
 
+# Bump when the canonical visual transform (e.g. render/resize/encoding) changes.
+# Cache keys and reindexing must treat this as part of the derived asset identity.
+VISUAL_TRANSFORM_VERSION = 1
+
 VLM_ENRICHABLE_KINDS = frozenset(
     {
         VisualKind.TABLE,

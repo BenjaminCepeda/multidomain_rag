@@ -8,13 +8,13 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `feat/adaptive-visual-enrichment-p1` (creada desde `develop`, base P0 `ad1e23f` / PR #57) |
-| Propósito de la rama | Fase 2 (P1): contención adaptativa por tendencia de latencia, cuadratura contable y ventanas acotadas/reanudables |
-| Base de código | `develop` @ `ad1e23f` (merge PR #57, estabilización P0) |
-| Wiki | 11 nodos en `.ai-wiki/` (inc. SAD-09 P0 y SAD-10 informe único P1); 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
-| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado (11 nodos, 0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
-| Compuertas | `ruff` ✅ · `format` ✅ (115 archivos) · `mypy` ✅ (58 fuentes) · `pytest` ✅ (277/277, 84.56%) · `just gate` ✅ |
-| Pruebas | 277/277 pasan (E2E D-10 + preflight/contención + caché visual + P0 + contención adaptativa P1/cuadratura/ventanas); cobertura 84.56% >= 80% |
+| Rama de trabajo | `feat/phase2-p2-resilience-identity-windows` (creada desde `develop`, base P1 `d04e2ad` / PR #58) |
+| Propósito de la rama | Fase 2 (P2): resiliencia real, gobernanza de identidad, unicidad de envío, continuidad por ventanas/checkpoints e higiene de artefactos |
+| Base de código | `develop` @ `d04e2ad` (merge PR #58, contención adaptativa P1) |
+| Wiki | 12 nodos en `.ai-wiki/` (inc. SAD-09 P0, SAD-10 P1 y SAD-11 informe único P2); 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
+| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado (12 nodos, 0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
+| Compuertas | `ruff` ✅ · `format` ✅ (119 archivos) · `mypy` ✅ (59 fuentes) · `pytest` ✅ (292/292, 85.17%) · `just gate` ✅ |
+| Pruebas | 292/292 pasan (E2E D-10 + preflight/contención + caché visual + P0 + P1 + P2: identidad/unicidad, checkpoints/cuarentena, limpieza protegida, resiliencia 33–45 s); cobertura 85.17% >= 80% |
 | PR | PRs previos mergeados (#53–#57, incl. Fase 1 caché visual y estabilización P0). PR de esta rama lo crea/fusiona el Arquitecto; `AGENTS.md` §5 fija plantilla exacta de entrega en Inglés |
 
 ---
@@ -54,6 +54,8 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 | 2026-12-22 | Estabilización P0 en `fix/visual-enrichment-p0-stabilization` (TDD, SAD-09) | `VisualEnrichmentGuard` (racha por inquilino/lote, reutilización neutral, `check_before_inference`) y `VisualEnrichmentTelemetry` (resumen único `completed|aborted`, `reused`/`inferred`/`degraded`, `reuse_saved_ms` con referencia latencial por tenant). Comparativa `data/smoke_test`: degradado 80% caché pasó de sin aborto / 16 timeouts / `upserts=2` a aborto de lote / 2 timeouts / `upserts=0`; frío `reused=61`/`inferred=57`/`reuse_saved_ms=1252.4`, caliente `reused=118`/`inferred=0`/`reuse_saved_ms=2422.8`. 264/264, 84.19%. |
 
 | 2026-12-22 | Fase 2 (P1) en `feat/adaptive-visual-enrichment-p1` (TDD, SAD-10): `VisualEnrichmentPacer` (promedio móvil por tenant solo de inferencias efectivas; espera controlada acotada a `max_ms` y presupuesto por lote; `sleeper` inyectable), cuadratura `accounting=square|mismatch` con `aborted_pending` y motivos/duración de enfriamiento en telemetría cerrada, y ventanas acotadas por `ingestion_batch_size_extended` con persistencia diferida. `AGENTS.md` §5 actualizado con plantilla exacta de PR. Evaluación comparativa `data/smoke_test` P0 vs P1: `ramp` P0 abortó (2 degradados, 8 llamadas, 0 upserts) vs P1 `completed` (5 enfriamientos / 5731.1 ms, 57 inferencias + 61 reutilizaciones, 1 degradado, 261 chunks persistidos); `degraded` P1 aborta `scope=batch` con `cooldown_events=0`, `aborted_pending=1`, `accounting=square`, `upserts=0`; `healthy` y `resume` sin regresión (0 enfriamientos, reanudación 118 hits / 0 inferencias). 277/277, 84.56%. |
+
+| 2026-12-22 | Fase 2 (P2) en `feat/phase2-p2-resilience-identity-windows` (TDD, SAD-11): recalibración a escala real 33–45 s (`ratio=1.10`, `min_increase_ms=3000`, `base_ms=8000`, `max_ms=20000`, `budget_ms=60000`) con `baseline=insufficient|ready` y `abrupt_engine_drop` sin contaminar el promedio móvil; `VisualEnrichmentAdmission` con envío único, colapso de duplicados antes de inferir y `policy_override`; `VisualEnrichmentCheckpoint` y `_commit_window` atómicos por ventana con cuarentena de degradados; `plan_artifact_cleanup` con `exclude` para higiene de derivados sin tocar ventanas confirmadas; `run_id` opaco y `VISUAL_ENRICHMENT_DIAG` opt-in. Comparativa controlada P1 vs P2 (reloj virtual a escala 33–45 s sobre `data/smoke_test`): `ramp_33_45` y `ramp_recoverable` P1 abortan (4 inferencias, 2 degradados, 0 enfriamientos, 0 chunks) frente a P2 `completed` (55–56 inferencias, 61 reutilizaciones, 3/2 enfriamientos, 7/3 enfriamientos, 261 chunks, cuarentena de ventana degradada, `dispatch_unique=vlm_calls=58`); `checkpoint_continuity` P2 conserva 1 checkpoint / 95 chunks vs P1 0; `dedup_collapse` P2 1 llamada vs P1 6; `artifact_cleanup` P2 elimina el huérfano vs P1 lo deja en disco. 292/292, 85.17%. |
 
 ## 3. Hallazgos del levantamiento
 

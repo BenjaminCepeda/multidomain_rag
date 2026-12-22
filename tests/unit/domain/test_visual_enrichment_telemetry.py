@@ -131,3 +131,37 @@ def test_aborted_pending_keeps_squareness_on_early_abort() -> None:
     assert "unaccounted=0" in aborted
     completed = telemetry.render_summary("t1", action="completed", elapsed_ms=80.0)
     assert "accounting=mismatch" in completed
+
+
+def test_p2_identity_checkpoint_and_hygiene_counters_in_summary() -> None:
+    telemetry = VisualEnrichmentTelemetry()
+    telemetry.record_chunk("t1", eligible=True)
+    telemetry.record_dispatch_unique("t1")
+    telemetry.record_reuse("t1", 1.0)
+    telemetry.record_chunk("t1", eligible=True)
+    telemetry.record_dedup_collapsed("t1")
+    telemetry.record_reuse("t1", 1.0)
+    telemetry.record_chunk("t1", eligible=True)
+    telemetry.record_dispatch_unique("t1")
+    telemetry.record_policy_override("t1")
+    telemetry.record_inference("t1", 20_000.0, degraded=False, reason_code="none")
+    telemetry.record_window_committed("t1")
+    telemetry.record_checkpoint("t1")
+    telemetry.record_window_quarantined("t1")
+    telemetry.record_artifacts_cleaned("t1", 2)
+    telemetry.record_artifact_cleanup_failure("t1")
+
+    summary = telemetry.render_summary(
+        "t1", action="completed", elapsed_ms=20_002.0, run_id="abc123def456", baseline="ready"
+    )
+    assert "run_id=abc123def456" in summary
+    assert "baseline=ready" in summary
+    assert "dispatch_unique=2" in summary
+    assert "dedup_collapsed=1" in summary
+    assert "policy_overrides=1" in summary
+    assert "windows_committed=1" in summary
+    assert "windows_quarantined=1" in summary
+    assert "checkpoints=1" in summary
+    assert "artifacts_cleaned=2" in summary
+    assert "artifact_cleanup_failures=1" in summary
+    assert "accounting=square" in summary

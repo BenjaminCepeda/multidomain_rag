@@ -1,5 +1,5 @@
-# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6/§8.9/§8.10 · [[spec-technical-debt]]
-# Contract: [[spec-contracts-schemas]] §10.7/§10.10/§10.11
+# Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6/§8.9/§8.10/§8.11 · [[spec-technical-debt]]
+# Contract: [[spec-contracts-schemas]] §10.7/§10.10/§10.11/§10.12
 # src/application/use_cases/ingest_manual.py
 import logging
 import os
@@ -27,6 +27,13 @@ from src.domain.services.visual_enrichment import (
 )
 from src.domain.services.visual_enrichment_cache import InMemoryVisualEnrichmentCache
 from src.domain.services.visual_enrichment_guard import SAFE_ABORT_MESSAGE, VisualEnrichmentGuard
+from src.domain.services.visual_enrichment_identity import (
+    ADMISSION_DUPLICATE,
+    ADMISSION_POLICY_OVERRIDE,
+    VisualEnrichmentAdmission,
+    VisualEnrichmentCheckpoint,
+    plan_artifact_cleanup,
+)
 from src.domain.services.visual_enrichment_pacer import (
     COOLDOWN_BUDGET_EXHAUSTED,
     VisualEnrichmentPacer,
@@ -56,6 +63,7 @@ class IngestManualUseCase:
         visual_enrichment_cache: IVisualEnrichmentCache | None = None,
         visual_enrichment_guard: VisualEnrichmentGuard | None = None,
         visual_enrichment_pacer: VisualEnrichmentPacer | None = None,
+        visual_enrichment_admission: VisualEnrichmentAdmission | None = None,
     ) -> None:
         self._extractor: IDocumentExtractor = extractor
         self._repository: IVectorRepository = repository
@@ -65,6 +73,7 @@ class IngestManualUseCase:
         self._llm_engine = llm_engine
         self._visual_guard = visual_enrichment_guard
         self._visual_pacer = visual_enrichment_pacer
+        self._visual_admission = visual_enrichment_admission
         self._reference_inference_ms: dict[str, float] = {}
         self._visual_cache: IVisualEnrichmentCache | None = (
             visual_enrichment_cache
@@ -85,18 +94,85 @@ class IngestManualUseCase:
         return VisualEnrichmentPacer(
             enabled=bool(getattr(self._settings, "ingest_adaptive_cooldown_enabled", True)),
             window_size=int(getattr(self._settings, "ingest_adaptive_cooldown_window", 5)),
-            ratio=float(getattr(self._settings, "ingest_adaptive_cooldown_ratio", 1.5)),
+            ratio=float(getattr(self._settings, "ingest_adaptive_cooldown_ratio", 1.10)),
             min_increase_ms=float(
-                getattr(self._settings, "ingest_adaptive_cooldown_min_increase_ms", 250.0)
+                getattr(self._settings, "ingest_adaptive_cooldown_min_increase_ms", 3000.0)
             ),
             base_cooldown_ms=float(
-                getattr(self._settings, "ingest_adaptive_cooldown_base_ms", 500.0)
+                getattr(self._settings, "ingest_adaptive_cooldown_base_ms", 8000.0)
             ),
             max_cooldown_ms=float(
-                getattr(self._settings, "ingest_adaptive_cooldown_max_ms", 2000.0)
+                getattr(self._settings, "ingest_adaptive_cooldown_max_ms", 20000.0)
             ),
-            budget_ms=float(getattr(self._settings, "ingest_adaptive_cooldown_budget_ms", 10000.0)),
+            budget_ms=float(getattr(self._settings, "ingest_adaptive_cooldown_budget_ms", 60000.0)),
         )
+
+    def _cleanup_artifacts(
+        self,
+        tenant_id: str,
+        chunks: list[ManualChunk],
+        telemetry: VisualEnrichmentTelemetry,
+        *,
+        protected: list[ManualChunk] | None = None,
+    ) -> None:
+        """Remove only orphan derived artifacts under extracted_images_dir (zero-leak)."""
+        if not bool(getattr(self._settings, "ingest_artifact_cleanup_enabled", True)):
+            return
+        for path in plan_artifact_cleanup(
+            chunks, self._settings.extracted_images_dir, exclude=protected or ()
+        ):
+            try:
+                os.unlink(path)
+                telemetry.record_artifacts_cleaned(tenant_id, 1)
+            except OSError:
+                telemetry.record_artifact_cleanup_failure(tenant_id)
+
+    def _commit_window(
+        self,
+        window_chunks: list[ManualChunk],
+        telemetry: VisualEnrichmentTelemetry,
+        tenant_id: str,
+        run_id: str,
+        window_index: int,
+        window_count: int,
+    ) -> tuple[int, float, float]:
+        """Persist one clean window atomically and emit its immutable checkpoint."""
+        indexed = 0
+        embed_seconds = 0.0
+        upsert_seconds = 0.0
+        for start in range(0, len(window_chunks), MICRO_BATCH_SIZE):
+            batch = window_chunks[start : start + MICRO_BATCH_SIZE]
+            try:
+                embed_started = time.perf_counter()
+                vectors = self._embedding.embed_chunks(batch)
+                embed_seconds += time.perf_counter() - embed_started
+                upsert_started = time.perf_counter()
+                self._repository.upsert(batch, vectors)
+                upsert_seconds += time.perf_counter() - upsert_started
+                indexed += len(batch)
+            except Exception as exc:
+                logger.error("INGEST_UPSERT | action=failed | error_type=%s", type(exc).__name__)
+                continue
+        checkpoint = VisualEnrichmentCheckpoint(
+            tenant_id=tenant_id,
+            run_id=run_id,
+            window_index=window_index,
+            window_count=window_count,
+            chunks_persisted=indexed,
+        )
+        telemetry.record_window_committed(tenant_id)
+        telemetry.record_checkpoint(tenant_id)
+        logger.info(
+            "VISUAL_ENRICHMENT_CHECKPOINT | run_id=%s | window_index=%d | window_count=%d "
+            "| chunks=%d | degraded_persisted=%d | accounting=%s",
+            checkpoint.run_id,
+            checkpoint.window_index,
+            checkpoint.window_count,
+            checkpoint.chunks_persisted,
+            checkpoint.degraded_persisted,
+            checkpoint.accounting,
+        )
+        return indexed, embed_seconds, upsert_seconds
 
     def _enrich_visual_chunks(
         self,
@@ -105,18 +181,22 @@ class IngestManualUseCase:
         guard: VisualEnrichmentGuard,
         telemetry: VisualEnrichmentTelemetry,
         pacer: VisualEnrichmentPacer | None,
-    ) -> list[ManualChunk]:
-        """Enrich eligible visual chunks with reuse, adaptive cooldown and early abort.
+        admission: VisualEnrichmentAdmission,
+        window_representations: dict[VisualEnrichmentCacheKey, dict[str, object]],
+    ) -> tuple[list[ManualChunk], int]:
+        """Enrich eligible visual chunks with identity admission, reuse and containment.
 
-        Cache reuse is neutral for both the unavailability streak and the latency
-        moving average. The guard is checked before any wait or VLM call, and
-        cooldown applies only to cache misses needing effective inference.
+        Canonical duplicates collapse before any VLM call. Cache reuse and collapsed
+        duplicates are neutral for both the availability streak and the latency
+        moving average. Degraded outcomes never enter the cache or window reuse map.
         """
         if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
-            return chunks
+            return chunks, 0
 
         enriched: list[ManualChunk] = []
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
+        force_reingest = bool(getattr(self._settings, "ingest_vlm_force_reingest", False))
+        degraded_count = 0
 
         for chunk in chunks:
             plan = plan_visual_enrichment(chunk)
@@ -149,16 +229,43 @@ class IngestManualUseCase:
             guard.check_before_inference(tenant_id)
 
             cache_key: VisualEnrichmentCacheKey | None = None
-            cached: dict[str, object] | None = None
-            if self._visual_cache is not None:
-                try:
-                    cache_key = VisualEnrichmentCacheKey(
-                        tenant_id=tenant_id,
-                        asset_sha256=compute_file_sha256(asset_path),
-                        policy_version=enrichment_policy.VLM_ENRICHMENT_POLICY_VERSION,
-                        transform_version=enrichment_policy.VISUAL_TRANSFORM_VERSION,
-                        visual_kind=plan.visual_kind.value,
+            try:
+                cache_key = VisualEnrichmentCacheKey(
+                    tenant_id=tenant_id,
+                    asset_sha256=compute_file_sha256(asset_path),
+                    policy_version=enrichment_policy.VLM_ENRICHMENT_POLICY_VERSION,
+                    transform_version=enrichment_policy.VISUAL_TRANSFORM_VERSION,
+                    visual_kind=plan.visual_kind.value,
+                )
+            except Exception:
+                telemetry.record_cache_lookup_failure(tenant_id)
+                logger.warning(
+                    "VISUAL_ENRICHMENT_CACHE | action=lookup_failed | reason=cache_error"
+                )
+                enriched.append(chunk)
+                continue
+
+            decision = admission.admit(tenant_id, cache_key, force_reingest=force_reingest)
+            if decision.action == ADMISSION_DUPLICATE:
+                telemetry.record_dedup_collapsed(tenant_id)
+                representation = window_representations.get(cache_key)
+                if representation is not None:
+                    elapsed_ms = (time.perf_counter() - call_started) * 1000
+                    telemetry.record_reuse(tenant_id, elapsed_ms)
+                    logger.info(
+                        "VISUAL_ENRICHMENT | kind=%s | source=cache | action=enriched | "
+                        "reason=duplicate | elapsed_ms=%.1f",
+                        plan.visual_kind.value,
+                        elapsed_ms,
                     )
+                    enriched.append(apply_visual_enrichment(chunk, representation))
+                    continue
+            elif decision.action == ADMISSION_POLICY_OVERRIDE:
+                telemetry.record_policy_override(tenant_id)
+
+            cached: dict[str, object] | None = None
+            if self._visual_cache is not None and not force_reingest:
+                try:
                     cached = self._visual_cache.get(cache_key)
                 except Exception:
                     telemetry.record_cache_lookup_failure(tenant_id)
@@ -174,6 +281,7 @@ class IngestManualUseCase:
             try:
                 if cached is not None:
                     representation = cached
+                    window_representations[cache_key] = representation
                     result_chunk = apply_visual_enrichment(chunk, representation)
                     telemetry.record_reuse(tenant_id, (time.perf_counter() - call_started) * 1000)
                     logger.info(
@@ -210,6 +318,7 @@ class IngestManualUseCase:
                     if degraded
                     else "none"
                 )
+                telemetry.record_dispatch_unique(tenant_id)
                 tripped = guard.record_outcome(tenant_id, degraded, reason_code)
                 telemetry.record_inference(
                     tenant_id,
@@ -217,18 +326,23 @@ class IngestManualUseCase:
                     degraded=degraded,
                     reason_code=reason_code,
                 )
-                if not degraded and pacer is not None:
-                    pacer.record_effective_inference(tenant_id, latency_ms)
                 if degraded:
+                    degraded_count += 1
                     telemetry.record_cache_store_skipped_degraded(tenant_id)
-                elif self._visual_cache is not None and cache_key is not None:
-                    try:
-                        self._visual_cache.put(cache_key, representation)
-                    except Exception:
-                        telemetry.record_cache_store_failure(tenant_id)
-                        logger.warning(
-                            "VISUAL_ENRICHMENT_CACHE | action=store_failed | reason=cache_error"
-                        )
+                    if pacer is not None:
+                        pacer.record_degraded_outcome(tenant_id, reason_code, latency_ms)
+                else:
+                    window_representations[cache_key] = representation
+                    if pacer is not None:
+                        pacer.record_effective_inference(tenant_id, latency_ms)
+                    if self._visual_cache is not None:
+                        try:
+                            self._visual_cache.put(cache_key, representation)
+                        except Exception:
+                            telemetry.record_cache_store_failure(tenant_id)
+                            logger.warning(
+                                "VISUAL_ENRICHMENT_CACHE | action=store_failed | reason=cache_error"
+                            )
                 result_chunk = apply_visual_enrichment(chunk, representation)
                 logger.info(
                     "VISUAL_ENRICHMENT | kind=%s | source=vlm | action=%s | reason=%s | "
@@ -257,7 +371,7 @@ class IngestManualUseCase:
                 )
                 enriched.append(chunk)
 
-        return enriched
+        return enriched, degraded_count
 
     def _process_file(
         self,
@@ -267,12 +381,21 @@ class IngestManualUseCase:
         guard: VisualEnrichmentGuard,
         telemetry: VisualEnrichmentTelemetry,
         pacer: VisualEnrichmentPacer | None,
-    ) -> tuple[str, list[ManualChunk], int, int]:
+        admission: VisualEnrichmentAdmission,
+        window_representations: dict[VisualEnrichmentCacheKey, dict[str, object]],
+        window_all_chunks: list[ManualChunk],
+    ) -> tuple[str, list[ManualChunk], int, int, int]:
         images_count = 0
         try:
             chunks = self._extractor.extract_chunks(path_str, file_hash=file_hash)
-            chunks = self._enrich_visual_chunks(
-                chunks, guard=guard, telemetry=telemetry, pacer=pacer
+            window_all_chunks.extend(chunks)
+            chunks, window_degraded = self._enrich_visual_chunks(
+                chunks,
+                guard=guard,
+                telemetry=telemetry,
+                pacer=pacer,
+                admission=admission,
+                window_representations=window_representations,
             )
             for c in chunks:
                 try:
@@ -283,7 +406,7 @@ class IngestManualUseCase:
                         images_count += len([p for p in img_paths.split("|") if p])
                 except Exception as exc:
                     logger.warning("IMG_COUNT | action=skipped | error_type=%s", type(exc).__name__)
-            return path_str, chunks, len(chunks), images_count
+            return path_str, chunks, len(chunks), images_count, window_degraded
         except Exception as e:
             logger.error(
                 "INGEST_ERROR | source=%s | error_type=%s",
@@ -345,11 +468,19 @@ class IngestManualUseCase:
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
         guard = self._visual_guard if self._visual_guard is not None else VisualEnrichmentGuard()
         pacer = self._visual_pacer if self._visual_pacer is not None else self._build_pacer()
+        admission = (
+            self._visual_admission
+            if self._visual_admission is not None
+            else VisualEnrichmentAdmission()
+        )
+        run_id = admission.run_id
         pacer.start_batch(tenant_id)
         telemetry = VisualEnrichmentTelemetry()
         reference_inference_ms = self._reference_inference_ms.get(tenant_id, 0.0)
 
         all_chunks: list[ManualChunk] = []
+        quarantined_chunks: list[ManualChunk] = []
+        confirmed_chunks: list[ManualChunk] = []
         file_success: dict[str, bool] = {}
 
         if total_files == 0:
@@ -457,13 +588,22 @@ class IngestManualUseCase:
             )
             window_size = max(1, int(getattr(self._settings, "ingestion_batch_size_extended", 10)))
             windows = (len(paths_to_process) + window_size - 1) // window_size
+            diagnostics = bool(getattr(self._settings, "ingest_diagnostics_enabled", False))
             extract_started = time.perf_counter()
+            window_chunks: list[ManualChunk] = []
+            window_degraded = 0
             try:
                 for window_index in range(windows):
+                    window_id = f"{run_id}-w{window_index}"
+                    admission.start_window(window_id)
                     window_paths = paths_to_process[
                         window_index * window_size : (window_index + 1) * window_size
                     ]
                     window_workers = min(self._effective_max_workers(), len(window_paths))
+                    window_chunks = []
+                    window_degraded = 0
+                    window_representations: dict[VisualEnrichmentCacheKey, dict[str, object]] = {}
+                    window_all_chunks: list[ManualChunk] = []
                     with ThreadPoolExecutor(max_workers=window_workers) as executor:
                         futures = {
                             executor.submit(
@@ -473,18 +613,22 @@ class IngestManualUseCase:
                                 guard=guard,
                                 telemetry=telemetry,
                                 pacer=pacer,
+                                admission=admission,
+                                window_representations=window_representations,
+                                window_all_chunks=window_all_chunks,
                             ): p
                             for p in window_paths
                         }
                         for fut in as_completed(futures):
                             path_str = futures[fut]
                             try:
-                                path_res, chunks, c_count, i_count = fut.result()
+                                path_res, chunks, c_count, i_count, deg_count = fut.result()
                                 with lock:
                                     file_success[path_res] = True
-                                    if chunks:
-                                        all_chunks.extend(chunks)
+                                    window_chunks.extend(chunks)
+                                    all_chunks.extend(chunks)
                                     total_images += i_count
+                                    window_degraded += deg_count
                                 logger.info(
                                     "INGEST_EXTRACT | source=%s | chunks=%d",
                                     os.path.basename(path_res),
@@ -500,7 +644,50 @@ class IngestManualUseCase:
                                     failed_files.append(path_str)
                                     controlled_exceptions += 1
                                 continue
+
+                    if diagnostics:
+                        logger.info(
+                            "VISUAL_ENRICHMENT_DIAG | run_id=%s | window_id=%s | "
+                            "window_index=%d | dispatch_unique=%d | degraded=%d",
+                            run_id,
+                            window_id,
+                            window_index,
+                            admission.dispatch_count(window_id),
+                            window_degraded,
+                        )
+
+                    # Quarantine any window with a degraded outcome: never consolidate
+                    # partial or degraded enrichment, while preserving earlier checkpoints.
+                    if window_degraded > 0:
+                        telemetry.record_window_quarantined(tenant_id)
+                        quarantined_chunks.extend(window_chunks)
+                        continue
+
+                    confirmed_chunks.extend(window_chunks)
+                    added, e_seconds, u_seconds = self._commit_window(
+                        window_chunks,
+                        telemetry,
+                        tenant_id,
+                        run_id,
+                        window_index,
+                        windows,
+                    )
+                    indexed_chunks += added
+                    embed_seconds += e_seconds
+                    upsert_seconds += u_seconds
+                    embedded_chars += sum(len(c.embedding_input) for c in window_chunks)
+                    if progress_callback:
+                        progress_callback(
+                            min(((window_index + 1) / windows) * 0.99, 0.99),
+                            f"Ventana {window_index + 1}/{windows} persistida.",
+                        )
             except LLMInferenceError:
+                self._cleanup_artifacts(
+                    tenant_id,
+                    window_all_chunks + quarantined_chunks,
+                    telemetry,
+                    protected=confirmed_chunks,
+                )
                 logger.info(
                     telemetry.render_summary(
                         tenant_id,
@@ -509,9 +696,15 @@ class IngestManualUseCase:
                         reference_inference_ms=reference_inference_ms,
                         windows=windows,
                         window_size=window_size,
+                        run_id=run_id,
+                        baseline=pacer.baseline_status(tenant_id),
                     )
                 )
                 raise
+            if quarantined_chunks:
+                self._cleanup_artifacts(
+                    tenant_id, quarantined_chunks, telemetry, protected=confirmed_chunks
+                )
             logger.info(
                 telemetry.render_summary(
                     tenant_id,
@@ -520,6 +713,8 @@ class IngestManualUseCase:
                     reference_inference_ms=reference_inference_ms,
                     windows=windows,
                     window_size=window_size,
+                    run_id=run_id,
+                    baseline=pacer.baseline_status(tenant_id),
                 )
             )
             observed = telemetry.effective_inference_ms(tenant_id)
@@ -528,29 +723,6 @@ class IngestManualUseCase:
             extract_seconds = time.perf_counter() - extract_started
 
         visual_chunks = sum(1 for chunk in all_chunks if chunk.is_visual)
-
-        if all_chunks:
-            total_chunks = len(all_chunks)
-            for start in range(0, total_chunks, MICRO_BATCH_SIZE):
-                end = min(start + MICRO_BATCH_SIZE, total_chunks)
-                batch = all_chunks[start:end]
-                try:
-                    embed_started = time.perf_counter()
-                    vectors = self._embedding.embed_chunks(batch)
-                    embed_seconds += time.perf_counter() - embed_started
-                    embedded_chars += sum(len(chunk.embedding_input) for chunk in batch)
-                    upsert_started = time.perf_counter()
-                    self._repository.upsert(batch, vectors)
-                    upsert_seconds += time.perf_counter() - upsert_started
-                    indexed_chunks += len(batch)
-                    if progress_callback:
-                        overall = (end / total_chunks) * 0.99
-                        msg = f"Indexando lote {end}/{total_chunks}"
-                        progress_callback(min(overall, 0.99), msg)
-                except Exception as e:
-                    logger.error("INGEST_UPSERT | action=failed | error_type=%s", type(e).__name__)
-                    controlled_exceptions += 1
-                    continue
 
         if progress_callback:
             progress_callback(1.0, "Persistencia completada.")

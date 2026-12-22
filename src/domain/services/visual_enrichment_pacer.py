@@ -1,11 +1,11 @@
-# Spec anchor: [[spec-contracts-schemas]] §10.11 · [[spec-multimodal-flows]] §8.10
+# Spec anchor: [[spec-contracts-schemas]] §10.11/§10.12 · [[spec-multimodal-flows]] §8.10/§8.11
 """Pure, tenant-partitioned adaptive cooldown based on effective inference latency.
 
 Only effective (non-degraded) VLM inferences feed the moving average; cache reuse
 and degraded outcomes are excluded. A bounded wait is decided from the observed
-increase over the previous moving average and applied before the next effective
-inference. This service never aborts: sustained unavailability remains owned by
-VisualEnrichmentGuard with batch scope.
+increase over the previous moving average (or from an abrupt engine drop) and
+applied before the next effective inference. This service never aborts: sustained
+unavailability remains owned by VisualEnrichmentGuard with batch scope.
 """
 
 from __future__ import annotations
@@ -16,21 +16,32 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from threading import Lock
 
-COOLDOWN_REASON_LATENCY_TREND = "latency_trend_elevated"
-COOLDOWN_BUDGET_EXHAUSTED = "cooldown_budget_exhausted"
-COOLDOWN_REASONS = frozenset({COOLDOWN_REASON_LATENCY_TREND, COOLDOWN_BUDGET_EXHAUSTED})
+from src.domain.services.visual_enrichment_guard import UNAVAILABLE_REASONS
 
+COOLDOWN_REASON_LATENCY_TREND = "latency_trend_elevated"
+COOLDOWN_REASON_ABRUPT_DROP = "abrupt_engine_drop"
+COOLDOWN_BUDGET_EXHAUSTED = "cooldown_budget_exhausted"
+COOLDOWN_REASONS = frozenset(
+    {COOLDOWN_REASON_LATENCY_TREND, COOLDOWN_REASON_ABRUPT_DROP, COOLDOWN_BUDGET_EXHAUSTED}
+)
+
+BASELINE_INSUFFICIENT = "insufficient"
+BASELINE_READY = "ready"
+BASELINE_STATES = frozenset({BASELINE_INSUFFICIENT, BASELINE_READY})
+
+# Recalibrated to real local VLM latencies (33-43 s effective, ~45 s ceiling).
 DEFAULT_WINDOW_SIZE = 5
-DEFAULT_RATIO = 1.5
-DEFAULT_MIN_INCREASE_MS = 250.0
-DEFAULT_BASE_COOLDOWN_MS = 500.0
-DEFAULT_MAX_COOLDOWN_MS = 2000.0
-DEFAULT_BUDGET_MS = 10000.0
+DEFAULT_RATIO = 1.10
+DEFAULT_MIN_INCREASE_MS = 3000.0
+DEFAULT_BASE_COOLDOWN_MS = 8000.0
+DEFAULT_MAX_COOLDOWN_MS = 20000.0
+DEFAULT_BUDGET_MS = 60000.0
+MIN_BASELINE_SAMPLES = 3
 
 
 @dataclass(frozen=True, slots=True)
 class CooldownDecision:
-    """Bounded cooldown decision derived from one effective inference."""
+    """Bounded cooldown decision derived from one VLM outcome."""
 
     reason: str | None
     duration_ms: float
@@ -81,6 +92,14 @@ class VisualEnrichmentPacer:
             self._pending.pop(tenant_id, None)
             self._spent[tenant_id] = 0.0
 
+    def baseline_status(self, tenant_id: str) -> str:
+        """Report whether the tenant has enough effective samples to judge latency."""
+        with self._lock:
+            samples = self._samples.get(tenant_id)
+            if samples and len(samples) >= MIN_BASELINE_SAMPLES:
+                return BASELINE_READY
+            return BASELINE_INSUFFICIENT
+
     def record_effective_inference(self, tenant_id: str, latency_ms: float) -> CooldownDecision:
         """Record one non-degraded VLM inference and compute the next bounded wait."""
         with self._lock:
@@ -91,7 +110,7 @@ class VisualEnrichmentPacer:
             ratio = latency_ms / baseline if baseline > 0 else 0.0
             elevated = (
                 self._enabled
-                and len(samples) >= 3
+                and len(samples) >= MIN_BASELINE_SAMPLES
                 and baseline > 0
                 and increase >= self._min_increase_ms
                 and ratio >= self._ratio
@@ -110,6 +129,25 @@ class VisualEnrichmentPacer:
             )
             if elevated:
                 self._pending[tenant_id] = decision
+            return decision
+
+    def record_degraded_outcome(
+        self, tenant_id: str, reason_code: str, latency_ms: float = 0.0
+    ) -> CooldownDecision:
+        """Schedule a bounded wait after an abrupt engine drop without polluting the average."""
+        with self._lock:
+            samples = self._samples.get(tenant_id)
+            baseline = sum(samples) / len(samples) if samples else 0.0
+            if not self._enabled or reason_code not in UNAVAILABLE_REASONS:
+                return CooldownDecision(None, 0.0, baseline, latency_ms, 0.0)
+            decision = CooldownDecision(
+                reason=COOLDOWN_REASON_ABRUPT_DROP,
+                duration_ms=min(self._max_cooldown_ms, self._base_cooldown_ms),
+                baseline_ms=baseline,
+                observed_ms=latency_ms,
+                increase_ratio=0.0,
+            )
+            self._pending[tenant_id] = decision
             return decision
 
     def acquire(self, tenant_id: str) -> tuple[str | None, float]:

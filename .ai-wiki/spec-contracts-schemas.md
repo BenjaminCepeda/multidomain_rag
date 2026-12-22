@@ -240,3 +240,22 @@ Servicios puros de dominio, sin dependencias de transporte, archivos, MaaS ni in
 
 Fronteras: `ILLMEngine`, `IVisualEnrichmentCache` y `CompositionRoot` permanecen intactos. El caso de uso solo coordina plan → guarda → caché → enfriamiento → inferencia → telemetría → ventanas.
 
+
+### 10.12 Contrato de resiliencia real, gobernanza de identidad y continuidad por ventanas (P2, v1.0.0)
+
+Servicios puros de dominio, sin transporte, archivos, MaaS ni infraestructura; particionamiento estricto por `tenant_id` y taxonomías cerradas:
+
+- **Extensión de `src/domain/services/visual_enrichment_pacer.py`**:
+  - Taxonomía cerrada de motivo: `latency_trend_elevated`, `abrupt_engine_drop`, `cooldown_budget_exhausted`; estado de muestra base `baseline=insufficient|ready` (sin muestra base suficiente no se declara tendencia).
+  - `record_effective_inference(tenant_id, latency_ms) -> CooldownDecision`: recalibrada a escala de decenas de segundos; `>= 3` muestras, `>= min_increase_ms`, `latency >= ratio * baseline`; duración `min(max_ms, base_ms * min(2.0, ratio))`.
+  - `record_degraded_outcome(tenant_id, reason_code, latency_ms) -> CooldownDecision`: ante caída abrupta del motor (`vlm_timeout`/`vlm_unavailable`/`vision_unsupported` en la taxonomía cerrada), emite `abrupt_engine_drop` con espera acotada `min(max_ms, base_ms)`, sin borrar el promedio móvil ni alimentarlo con el degradado; nunca aborta (el corte global `scope=batch` sigue en `VisualEnrichmentGuard`).
+  - `start_batch` / `acquire` / `moving_average` conservan su semántica: presupuesto agregado por lote, `sleeper` inyectable y ausencia de reutilización cruzada entre inquilinos.
+- **`src/domain/services/visual_enrichment_identity.py`** (`VisualEnrichmentAdmission`, `AdmissionDecision`, `VisualEnrichmentCheckpoint`, `plan_artifact_cleanup`):
+  - `admit(tenant_id, cache_key, *, force_reingest=False) -> AdmissionDecision`: `admit` (primera aparición canónica en la ventana), `duplicate` (derivado equivalente ya enviado en la misma ventana; se reutiliza la representación sin abrir otro turno de inferencia), `policy_override` (reingesta forzada/anulación explícita de política, auditable, sin reutilización de caché ni persistencia de degradados).
+  - Unicidad de envío: registro por `(tenant_id, cache_key)` dentro de la ventana activa; `start_window(window_id)` reinicia el alcance de la ventana conservando la identidad global del lote. Correlación opaca `run_id`/`window_id` (UUID hex, sin rutas ni hashes crudos).
+  - `VisualEnrichmentCheckpoint`: registro inmutable por ventana cerrada (`tenant_id`, `run_id`, `window_index`, `window_count`, `chunks_persisted`, `degraded_persisted=0`, `accounting=square`); una ventana con cualquier degradado se pone en cuarentena y no se consolida.
+  - `plan_artifact_cleanup(chunks, images_root) -> tuple[str, ...]`: calcula únicamente derivados (`vision_path`/`vision_paths`/`thumb_path`/`thumb_paths`) contenidos estrictamente bajo `images_root` para ventanas no consolidadas; nunca incluye originales ni artefactos de ventanas confirmadas. Sin logging de rutas.
+- **Extensión de `src/domain/services/visual_enrichment_telemetry.py`**: `dedup_collapsed`, `policy_overrides`, `dispatch_unique`, `windows_committed`, `windows_quarantined`, `checkpoints`, `artifacts_cleaned`, `artifact_cleanup_failures`, `run_id` opaco y `baseline=insufficient|ready`. Cuadratura P1 intacta (`accounting=square|mismatch`, `aborted_pending`, `unaccounted`).
+- **`Settings`** (sin cambios en `ILLMEngine`, `IVisualEnrichmentCache` ni `CompositionRoot`): recalibración `ingest_adaptive_cooldown_min_increase_ms=3000`, `_base_ms=8000`, `_max_ms=20000`, `_budget_ms=60000`, `_ratio=1.10`, `_window=5`; `ingest_vlm_force_reingest=False` (anulación explícita), `ingest_diagnostics_enabled=False` (diagnóstico opt-in de desarrollo/pruebas), `ingest_artifact_cleanup_enabled=True`. Validadores: `base <= max`, `max_ms/1000 <= llm_queue_timeout_seconds`, `queue_timeout >= vision_read_timeout`, `budget_ms >= max_ms`.
+
+Fronteras: precedencia canónica de activo analítico (`vision_path` → `vision_paths` → `image_path` → `image_paths`, miniaturas excluidas) y longitud/calidad de derivados sin cambios; cualquier experimento de compresión queda fuera de esta especificación.

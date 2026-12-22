@@ -121,22 +121,28 @@ class Settings(BaseSettings):
     tenant_id: str = Field(default="default", min_length=1)
     visual_enrichment_cache_enabled: bool = Field(default=True)
     visual_enrichment_cache_dir: str = Field(default="data/cache/visual_enrichment")
-    # --- Adaptive VLM cooldown (Fase 2 P1, tenant-partitioned, bounded) ---
+    # --- Adaptive VLM cooldown (Fase 2 P1/P2, tenant-partitioned, bounded) ---
     ingest_adaptive_cooldown_enabled: bool = Field(default=True)
     ingest_adaptive_cooldown_window: int = Field(default=5, ge=2, le=50)
-    ingest_adaptive_cooldown_ratio: float = Field(default=1.5, gt=1.0, le=10.0)
-    ingest_adaptive_cooldown_min_increase_ms: float = Field(default=250.0, ge=0.0)
-    ingest_adaptive_cooldown_base_ms: float = Field(default=500.0, ge=0.0, le=10000.0)
-    ingest_adaptive_cooldown_max_ms: float = Field(default=2000.0, ge=0.0, le=10000.0)
-    ingest_adaptive_cooldown_budget_ms: float = Field(default=10000.0, ge=0.0)
+    ingest_adaptive_cooldown_ratio: float = Field(default=1.10, gt=1.0, le=10.0)
+    ingest_adaptive_cooldown_min_increase_ms: float = Field(default=3000.0, ge=0.0)
+    ingest_adaptive_cooldown_base_ms: float = Field(default=8000.0, ge=0.0, le=60000.0)
+    ingest_adaptive_cooldown_max_ms: float = Field(default=20000.0, ge=0.0, le=60000.0)
+    ingest_adaptive_cooldown_budget_ms: float = Field(default=60000.0, ge=0.0)
+    # Explicit, auditable policy override and bounded local diagnostics (P2).
+    ingest_vlm_force_reingest: bool = Field(default=False)
+    ingest_diagnostics_enabled: bool = Field(default=False)
+    ingest_artifact_cleanup_enabled: bool = Field(default=True)
 
     @model_validator(mode="after")
     def _validate_adaptive_cooldown_budgets(self) -> "Settings":
-        """Align cooldown waits with queue/vision timeouts (SAD-03 §10.11)."""
+        """Align cooldown waits with queue/vision timeouts (SAD-03 §10.11/§10.12)."""
         if self.llm_queue_timeout_seconds < self.llm_vision_read_timeout_seconds:
             raise ValueError("queue timeout must be >= vision read timeout")
         if self.ingest_adaptive_cooldown_base_ms > self.ingest_adaptive_cooldown_max_ms:
             raise ValueError("base cooldown must not exceed max cooldown")
         if self.ingest_adaptive_cooldown_max_ms / 1000.0 > self.llm_queue_timeout_seconds:
             raise ValueError("max cooldown must fit within queue timeout")
+        if self.ingest_adaptive_cooldown_budget_ms < self.ingest_adaptive_cooldown_max_ms:
+            raise ValueError("cooldown budget must cover at least one max wait")
         return self

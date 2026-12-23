@@ -21,7 +21,12 @@ from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
+from src.domain.ports.visual_enrichment_ledger import IVisualCoverageReader
 from src.domain.services.citation_renderer import CitationRenderer
+from src.domain.services.visual_coverage import (
+    MetadataVisualCoverageReader,
+    coverage_annotation,
+)
 from src.domain.services.visual_embedding import build_visual_embedding_text
 from src.domain.services.visual_intent import detect_visual_intent
 from src.infrastructure.config.settings import Settings
@@ -65,11 +70,15 @@ class OrchestrateAgentUseCase:
         vector_repo: IVectorRepository,
         embedding: IEmbeddingService,
         settings: Settings,
+        coverage_reader: IVisualCoverageReader | None = None,
     ) -> None:
         self._llm: ILLMEngine = llm_engine
         self._repo: IVectorRepository = vector_repo
         self._embedding: IEmbeddingService = embedding
         self._settings = settings
+        self._coverage_reader: IVisualCoverageReader = (
+            coverage_reader or MetadataVisualCoverageReader()
+        )
 
     def execute(self, payload: InboundPayloadDTO) -> OutboundResponseDTO:
         turn_id = uuid.uuid4().hex
@@ -432,6 +441,16 @@ class OrchestrateAgentUseCase:
             )
             logger.info(trace.format_line())
 
+            coverage = self._coverage_reader.coverage(citation_chunks)
+            if coverage.has_partial:
+                logger.info(
+                    "VISUAL_COVERAGE | turn_id=%s | state=%s | visual=%d | pending=%d",
+                    turn_id,
+                    coverage.state,
+                    coverage.retrieved_visual,
+                    coverage.pending_visual,
+                )
+
             return OutboundResponseDTO(
                 response_text=respuesta_final,
                 is_degraded=turn_degraded,
@@ -441,6 +460,8 @@ class OrchestrateAgentUseCase:
                 timings=timings,
                 visual_evidence=visual_evidence,
                 turn_id=turn_id,
+                visual_coverage=coverage.state,
+                pending_visual_chunks=coverage.pending_visual,
             )
 
         except DomainBaseError as exc:
@@ -588,6 +609,9 @@ class OrchestrateAgentUseCase:
                 header += f"DOCUMENTO: {document_title}\n"
             if image_title:
                 header += f"IMAGEN: {image_title}\n"
+            annotation = coverage_annotation(c)
+            if annotation:
+                header += f"{annotation}\n"
             # The LLM consumes the optimized derivative, never the
             # full-resolution original kept for the UI.
             if include_image_paths:

@@ -1,14 +1,17 @@
 # Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
 # src/infrastructure/adapters/qdrant_adapter.py
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
     FieldCondition,
     Filter,
+    HasIdCondition,
+    IsEmptyCondition,
     MatchValue,
+    PayloadField,
     PointStruct,
     SparseIndexParams,
     SparseVector,
@@ -19,8 +22,17 @@ from qdrant_client.models import (
 from src.domain.exceptions.core_errors import VectorStorageError
 from src.domain.models.document import ManualChunk
 from src.domain.models.embedding import EmbeddingVector
+from src.domain.models.visual_coverage import (
+    VISUAL_ENRICHMENT_STATE_KEY,
+    VISUAL_STATE_PENDING,
+    VISUAL_STATES,
+)
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.vector_repository import IVectorRepository
+from src.domain.ports.visual_enrichment_ledger import (
+    IPendingVisualSelector,
+    IVisualStatePromoter,
+)
 from src.infrastructure.adapters.embedding_adapter import SentenceTransformerEmbeddingAdapter
 from src.infrastructure.config.settings import Settings
 
@@ -34,7 +46,7 @@ DENSE_VECTOR_NAME = "dense"
 SPARSE_VECTOR_NAME = "sparse"
 
 
-class QdrantAdapter(IVectorRepository):
+class QdrantAdapter(IVectorRepository, IPendingVisualSelector, IVisualStatePromoter):
     """Qdrant adapter with centralized settings and micro-batched upserts."""
 
     def __init__(
@@ -113,7 +125,7 @@ class QdrantAdapter(IVectorRepository):
         self._ensure_collection()
 
     @staticmethod
-    def _build_payload(chunk: ManualChunk) -> dict[str, object]:
+    def _build_payload(chunk: ManualChunk, tenant_id: str | None = None) -> dict[str, object]:
         """Build the Qdrant payload, preserving enriched visual context fields."""
         payload: dict[str, object] = {
             "chunk_id": str(chunk.chunk_id),
@@ -130,6 +142,8 @@ class QdrantAdapter(IVectorRepository):
                 else None
             ),
         }
+        if tenant_id:
+            payload["tenant_id"] = tenant_id
         if chunk.embedding_text and chunk.embedding_text.strip():
             # Preserve the canonical dense recipe so query-time re-scoring uses
             # exactly the same representation that produced the stored vector.
@@ -174,7 +188,7 @@ class QdrantAdapter(IVectorRepository):
                         logger.debug(
                             "SPARSE_VECTOR_SKIPPED | chunk_id=%s | error=%s", chunk.chunk_id, exc
                         )
-                payload_dict = self._build_payload(chunk)
+                payload_dict = self._build_payload(chunk, self._settings.tenant_id)
                 point_id_int = chunk.chunk_id.stable_point_id()
                 points.append(
                     PointStruct(
@@ -263,50 +277,54 @@ class QdrantAdapter(IVectorRepository):
         ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:limit]
         retrieval_elapsed = time.perf_counter() - retrieval_start
         logger.info("HYBRID_SEARCH_TIMING | retrieval_s=%.3f", retrieval_elapsed)
-        valid_results: list[ManualChunk] = []
+        return [
+            self._chunk_from_payload(payloads.get(key) or {}, fallback_id=key)
+            for key, _rrf_score in ranked
+        ]
+
+    @staticmethod
+    def _chunk_from_payload(
+        payload_raw: Mapping[str, object], *, fallback_id: str = ""
+    ) -> ManualChunk:
+        """Rebuild a domain chunk from a stored payload (Zero-Log fields only)."""
         from src.domain.models.ids import ChunkId
 
-        for key, _rrf_score in ranked:
-            payload_raw = payloads.get(key) or {}
-            chunk_id_raw = payload_raw.get("chunk_id") or key
-            page_val = payload_raw.get("page", 1)
-            try:
-                if page_val is None:
-                    page_int = 1
-                elif isinstance(page_val, int):
-                    page_int = page_val
-                elif isinstance(page_val, float):
-                    page_int = int(page_val)
-                else:
-                    page_int = int(str(page_val))
-            except Exception:
+        chunk_id_raw = payload_raw.get("chunk_id") or fallback_id
+        page_val = payload_raw.get("page", 1)
+        try:
+            if page_val is None:
                 page_int = 1
-            section_val = payload_raw.get("section")
-            section_str = str(section_val) if section_val is not None else None
-            embedding_text_val = payload_raw.get("embedding_text")
-            embedding_text = (
-                embedding_text_val
-                if isinstance(embedding_text_val, str) and embedding_text_val.strip()
-                else None
-            )
-            metadata_dict: dict[str, str | int | float | bool] = {}
-            for k, v in payload_raw.items():
-                if k == "embedding_text":
-                    continue
-                if isinstance(v, str | int | float | bool):
-                    metadata_dict[k] = v
-            valid_results.append(
-                ManualChunk(
-                    chunk_id=ChunkId(str(chunk_id_raw)),
-                    content=str(payload_raw.get("content", "")),
-                    is_visual=bool(payload_raw.get("is_visual", False)),
-                    page=page_int,
-                    section=section_str,
-                    metadata=metadata_dict,
-                    embedding_text=embedding_text,
-                )
-            )
-        return valid_results
+            elif isinstance(page_val, int):
+                page_int = page_val
+            elif isinstance(page_val, float):
+                page_int = int(page_val)
+            else:
+                page_int = int(str(page_val))
+        except Exception:
+            page_int = 1
+        section_val = payload_raw.get("section")
+        section_str = str(section_val) if section_val is not None else None
+        embedding_text_val = payload_raw.get("embedding_text")
+        embedding_text = (
+            embedding_text_val
+            if isinstance(embedding_text_val, str) and embedding_text_val.strip()
+            else None
+        )
+        metadata_dict: dict[str, str | int | float | bool] = {}
+        for key, value in payload_raw.items():
+            if key == "embedding_text":
+                continue
+            if isinstance(value, str | int | float | bool):
+                metadata_dict[key] = value
+        return ManualChunk(
+            chunk_id=ChunkId(str(chunk_id_raw)),
+            content=str(payload_raw.get("content", "")),
+            is_visual=bool(payload_raw.get("is_visual", False)),
+            page=page_int,
+            section=section_str,
+            metadata=metadata_dict,
+            embedding_text=embedding_text,
+        )
 
     def count(self) -> int:
         self._ensure_collection()
@@ -320,17 +338,37 @@ class QdrantAdapter(IVectorRepository):
         if not file_hash:
             return False
         self._ensure_collection()
+        tenant_id = str(getattr(getattr(self, "_settings", None), "tenant_id", "") or "")
+        count_filter = (
+            Filter(
+                must=[
+                    FieldCondition(
+                        key="file_hash",
+                        match=MatchValue(value=file_hash),
+                    )
+                ],
+                should=[
+                    FieldCondition(
+                        key="tenant_id",
+                        match=MatchValue(value=tenant_id),
+                    ),
+                    IsEmptyCondition(is_empty=PayloadField(key="tenant_id")),
+                ],
+            )
+            if tenant_id
+            else Filter(
+                must=[
+                    FieldCondition(
+                        key="file_hash",
+                        match=MatchValue(value=file_hash),
+                    )
+                ]
+            )
+        )
         try:
             result = self._client.count(
                 collection_name=self._collection_name,
-                count_filter=Filter(
-                    must=[
-                        FieldCondition(
-                            key="file_hash",
-                            match=MatchValue(value=file_hash),
-                        )
-                    ]
-                ),
+                count_filter=count_filter,
                 exact=True,
             )
         except Exception as exc:
@@ -338,6 +376,82 @@ class QdrantAdapter(IVectorRepository):
                 "Fallo al comprobar la huella del documento en Qdrant.", exc
             ) from exc
         return result.count > 0
+
+    def list_pending(self, tenant_id: str, limit: int) -> list[ManualChunk]:
+        """Scroll pending visual units strictly scoped to one tenant."""
+        if limit <= 0:
+            return []
+        self._ensure_collection()
+        try:
+            records, _ = self._client.scroll(
+                collection_name=self._collection_name,
+                scroll_filter=Filter(
+                    must=[
+                        FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id)),
+                        FieldCondition(
+                            key=VISUAL_ENRICHMENT_STATE_KEY,
+                            match=MatchValue(value=VISUAL_STATE_PENDING),
+                        ),
+                        FieldCondition(key="is_visual", match=MatchValue(value=True)),
+                    ]
+                ),
+                limit=limit,
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception as exc:
+            raise VectorStorageError(
+                "Fallo al seleccionar unidades visuales pendientes.", exc
+            ) from exc
+        return [
+            self._chunk_from_payload(record.payload or {}, fallback_id=str(record.id))
+            for record in records
+        ]
+
+    def promote(self, tenant_id: str, chunk_ids: Sequence[str], state: str) -> int:
+        """Promote visual state only for points owned by ``tenant_id``."""
+        from src.domain.models.ids import ChunkId
+
+        if state not in VISUAL_STATES:
+            raise ValueError("unknown visual state")
+        if not chunk_ids:
+            return 0
+        if len(set(chunk_ids)) != len(chunk_ids):
+            raise ValueError("duplicate chunk id")
+        self._ensure_collection()
+        point_ids: list[int | str] = [ChunkId(chunk_id).stable_point_id() for chunk_id in chunk_ids]
+        try:
+            owned = self._client.count(
+                collection_name=self._collection_name,
+                count_filter=Filter(
+                    must=[
+                        HasIdCondition(has_id=point_ids),
+                        FieldCondition(key="tenant_id", match=MatchValue(value=tenant_id)),
+                    ]
+                ),
+                exact=True,
+            ).count
+        except Exception as exc:
+            raise VectorStorageError(
+                "Fallo al verificar la propiedad de unidades visuales.", exc
+            ) from exc
+        if owned != len(point_ids):
+            logger.warning(
+                "VISUAL_STATE | action=rejected | reason=tenant_or_missing | "
+                "requested=%d | owned=%d",
+                len(point_ids),
+                owned,
+            )
+            return 0
+        try:
+            self._client.set_payload(
+                collection_name=self._collection_name,
+                payload={VISUAL_ENRICHMENT_STATE_KEY: state},
+                points=point_ids,
+            )
+        except Exception as exc:
+            raise VectorStorageError("Fallo al promover el estado visual.", exc) from exc
+        return owned
 
     def clear(self) -> None:
         try:

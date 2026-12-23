@@ -58,3 +58,5 @@ class OutboundResponseDTO:
     timings: PhaseTimings | None = None
     visual_evidence: tuple[VisualEvidenceDTO, ...] = ()
     turn_id: str | None = None
+    visual_coverage: str = "not_applicable"
+    pending_visual_chunks: int = 0

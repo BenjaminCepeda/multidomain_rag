@@ -17,3 +17,18 @@ class IngestionResultDTO:
     skipped_duplicates: int
     failed_files: tuple[str, ...]
     duration_seconds: float
+
+
+@dataclass(frozen=True)
+class DeferredVisualEnrichmentResultDTO:
+    """Zero-Log outcome of one reentrant deferred visual enrichment pass."""
+
+    selected: int = 0
+    enriched: int = 0
+    degraded: int = 0
+    promoted: int = 0
+    repaired: int = 0
+    skipped_committed: int = 0
+    batches_committed: int = 0
+    batches_failed: int = 0
+    duration_seconds: float = 0.0

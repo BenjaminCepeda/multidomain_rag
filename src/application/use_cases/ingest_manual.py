@@ -16,6 +16,11 @@ from src.domain.exceptions.core_errors import LLMInferenceError, PersistenceInte
 from src.domain.models.document import ManualChunk
 from src.domain.models.embedding import EmbeddingVector
 from src.domain.models.telemetry import LLMCallMetrics
+from src.domain.models.visual_coverage import (
+    VISUAL_STATE_CONSOLIDATED,
+    VISUAL_STATE_NOT_APPLICABLE,
+    VISUAL_STATE_PENDING,
+)
 from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.ingestion_manifest import (
@@ -35,6 +40,7 @@ from src.domain.services.hierarchical_persistence import (
     COMMIT_COMMITTED,
     COMMIT_FAILED,
     COMMIT_QUARANTINED,
+    MATURITY_DEFERRED,
     MATURITY_DEGRADED,
     MATURITY_ENRICHED,
     MATURITY_PLAIN,
@@ -56,6 +62,7 @@ from src.domain.services.hierarchical_persistence import (
     plan_resume,
     verify_manifest,
 )
+from src.domain.services.visual_coverage import with_visual_state
 from src.domain.services.visual_enrichment import (
     apply_visual_enrichment,
     enrich_visual_representation,
@@ -164,7 +171,12 @@ class IngestManualUseCase:
         log never attributes the containment cap to ``INGEST_MAX_WORKERS``.
         """
         configured = max(1, self._max_workers)
-        if self._llm_engine is not None and self._settings.ingest_vlm_enrichment_enabled:
+        deferred = bool(getattr(self._settings, "ingest_deferred_visual_enrichment_enabled", False))
+        if (
+            self._llm_engine is not None
+            and self._settings.ingest_vlm_enrichment_enabled
+            and not deferred
+        ):
             return configured, 1, "vlm_serial_guard"
         return configured, configured, "settings.ingest_max_workers"
 
@@ -412,6 +424,24 @@ class IngestManualUseCase:
         maturity of every returned unit (``plain|enriched|reused|degraded``).
         """
         maturity: dict[str, str] = {str(chunk.chunk_id): MATURITY_PLAIN for chunk in chunks}
+        if bool(getattr(self._settings, "ingest_deferred_visual_enrichment_enabled", False)):
+            # P3.B base lane: never block on the VLM. Persist visual metadata and
+            # an explicit pending state; the reentrant lane consolidates later.
+            deferred_chunks: list[ManualChunk] = []
+            for chunk in chunks:
+                plan = plan_visual_enrichment(chunk)
+                chunk_id = str(chunk.chunk_id)
+                if not chunk.is_visual:
+                    deferred_chunks.append(chunk)
+                elif plan.skip_reason == VisualSkipReason.ALREADY_CURRENT:
+                    deferred_chunks.append(with_visual_state(chunk, VISUAL_STATE_CONSOLIDATED))
+                    maturity[chunk_id] = MATURITY_REUSED
+                elif plan.eligible and plan.asset is not None and os.path.isfile(plan.asset.path):
+                    deferred_chunks.append(with_visual_state(chunk, VISUAL_STATE_PENDING))
+                    maturity[chunk_id] = MATURITY_DEFERRED
+                else:
+                    deferred_chunks.append(with_visual_state(chunk, VISUAL_STATE_NOT_APPLICABLE))
+            return deferred_chunks, 0, maturity
         if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
             return chunks, 0, maturity
 
@@ -688,7 +718,11 @@ class IngestManualUseCase:
             raise
 
     def _assert_vlm_roles_available(self) -> None:
-        if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
+        if (
+            self._llm_engine is None
+            or not self._settings.ingest_vlm_enrichment_enabled
+            or bool(getattr(self._settings, "ingest_deferred_visual_enrichment_enabled", False))
+        ):
             return
         try:
             status = self._llm_engine.check_role_availability()
@@ -939,12 +973,15 @@ class IngestManualUseCase:
             max_workers = min(effective_workers, total_files)
             logger.info(
                 "INGEST_CONFIG | max_workers=%d | configured=%d | effective=%d | "
-                "source=%s | vlm_enabled=%s",
+                "source=%s | vlm_enabled=%s | deferred=%s",
                 max_workers,
                 configured_workers,
                 effective_workers,
                 worker_source,
                 str(self._settings.ingest_vlm_enrichment_enabled).lower(),
+                str(
+                    getattr(self._settings, "ingest_deferred_visual_enrichment_enabled", False)
+                ).lower(),
             )
             window_size = max(1, int(getattr(self._settings, "ingestion_batch_size_extended", 10)))
             windows = (len(paths_to_process) + window_size - 1) // window_size

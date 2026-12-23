@@ -2,10 +2,12 @@
 # src/infrastructure/composition/root.py
 from dataclasses import dataclass
 
+from src.application.use_cases.enrich_pending_visual import EnrichPendingVisualUseCase
 from src.application.use_cases.ingest_manual import IngestManualUseCase
 from src.application.use_cases.manage_sources import ManageSourcesUseCase
 from src.application.use_cases.orchestrate_agent import OrchestrateAgentUseCase
 from src.domain.ports.embedding_service import IEmbeddingService
+from src.domain.services.visual_coverage import MetadataVisualCoverageReader
 from src.infrastructure.adapters.embedding_adapter import SentenceTransformerEmbeddingAdapter
 from src.infrastructure.adapters.local_llm_adapter import LocalLLMAdapter
 from src.infrastructure.adapters.pymupdf_adapter import PyMuPDFAdapter
@@ -28,6 +30,7 @@ class ApplicationContext:
     extractor: PyMuPDFAdapter
     stt: STTAdapter
     ingest_use_case: IngestManualUseCase
+    enrich_visual_use_case: EnrichPendingVisualUseCase
     orchestrate_use_case: OrchestrateAgentUseCase
     manage_sources_use_case: ManageSourcesUseCase
 
@@ -48,6 +51,7 @@ class CompositionRoot:
             device=self.settings.stt_device,
         )
         manifest_store = FileManifestStore(self.settings)
+        checkpoint_registry = FileCheckpointRegistry(manifest_store)
 
         ingest_uc = IngestManualUseCase(
             extractor=extractor,
@@ -56,7 +60,18 @@ class CompositionRoot:
             settings=self.settings,
             llm_engine=llm if self.settings.ingest_vlm_enrichment_enabled else None,
             manifest_store=manifest_store,
-            checkpoint_registry=FileCheckpointRegistry(manifest_store),
+            checkpoint_registry=checkpoint_registry,
+            integrity_verifier=ManifestIntegrityVerifier(),
+        )
+        enrich_visual_uc = EnrichPendingVisualUseCase(
+            selector=vector_repo,
+            promoter=vector_repo,
+            repository=vector_repo,
+            embedding=embedding,
+            llm_engine=llm,
+            settings=self.settings,
+            manifest_store=manifest_store,
+            checkpoint_registry=checkpoint_registry,
             integrity_verifier=ManifestIntegrityVerifier(),
         )
         orchestrate_uc = OrchestrateAgentUseCase(
@@ -64,6 +79,7 @@ class CompositionRoot:
             vector_repo=vector_repo,
             embedding=embedding,
             settings=self.settings,
+            coverage_reader=MetadataVisualCoverageReader(),
         )
         manage_sources_uc = ManageSourcesUseCase(repository=vector_repo, settings=self.settings)
 
@@ -75,6 +91,7 @@ class CompositionRoot:
             extractor=extractor,
             stt=stt,
             ingest_use_case=ingest_uc,
+            enrich_visual_use_case=enrich_visual_uc,
             orchestrate_use_case=orchestrate_uc,
             manage_sources_use_case=manage_sources_uc,
         )

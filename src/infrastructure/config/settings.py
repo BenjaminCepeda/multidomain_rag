@@ -35,6 +35,10 @@ class Settings(BaseSettings):
     # Opt-in VLM enrichment during ingestion. When disabled (default) the
     # use case stays deterministic and no vision model role is activated.
     ingest_vlm_enrichment_enabled: bool = Field(default=False)
+    # P3.B: persist base chunks immediately and defer visual transcription to
+    # the reentrant visual lane. Opt-in keeps the inline path as the default.
+    ingest_deferred_visual_enrichment_enabled: bool = Field(default=False)
+    ingest_deferred_visual_batch_size: int = Field(default=8, ge=1, le=64)
 
     # --- Router governance ---
     # Classification of three options never needs a long completion: the

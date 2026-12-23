@@ -21,11 +21,13 @@ MATURITY_PLAIN = "plain"
 MATURITY_ENRICHED = "enriched"
 MATURITY_REUSED = "reused"
 MATURITY_DEGRADED = "degraded"
+MATURITY_DEFERRED = "deferred"
 MATURITY_PENDING = "pending"
 MATURITY_ORDER = (
     MATURITY_PLAIN,
     MATURITY_ENRICHED,
     MATURITY_REUSED,
+    MATURITY_DEFERRED,
     MATURITY_DEGRADED,
     MATURITY_PENDING,
 )
@@ -104,6 +106,7 @@ class VisualMaturityLedger:
     plain: int = 0
     enriched: int = 0
     reused: int = 0
+    deferred: int = 0
     degraded: int = 0
     pending: int = 0
 
@@ -114,7 +117,9 @@ class VisualMaturityLedger:
 
     @property
     def total(self) -> int:
-        return self.plain + self.enriched + self.reused + self.degraded + self.pending
+        return (
+            self.plain + self.enriched + self.reused + self.deferred + self.degraded + self.pending
+        )
 
     def is_square(self, requested: int) -> bool:
         return requested >= 0 and self.total == requested
@@ -124,6 +129,7 @@ class VisualMaturityLedger:
             plain=self.plain + other.plain,
             enriched=self.enriched + other.enriched,
             reused=self.reused + other.reused,
+            deferred=self.deferred + other.deferred,
             degraded=self.degraded + other.degraded,
             pending=self.pending + other.pending,
         )
@@ -137,6 +143,7 @@ class VisualMaturityLedger:
             plain=int(counts.get(MATURITY_PLAIN, 0)),
             enriched=int(counts.get(MATURITY_ENRICHED, 0)),
             reused=int(counts.get(MATURITY_REUSED, 0)),
+            deferred=int(counts.get(MATURITY_DEFERRED, 0)),
             degraded=int(counts.get(MATURITY_DEGRADED, 0)),
             pending=int(counts.get(MATURITY_PENDING, 0)),
         )
@@ -256,7 +263,12 @@ class SubBatchRecord:
         return (
             self.maturity.is_square(self.requested)
             and self.persisted
-            == self.maturity.enriched + self.maturity.reused + self.maturity.plain
+            == (
+                self.maturity.enriched
+                + self.maturity.reused
+                + self.maturity.plain
+                + self.maturity.deferred
+            )
             and self.quarantined == self.maturity.degraded
             and self.failed == self.maturity.pending
         )

@@ -50,6 +50,10 @@ class VisualEnrichmentMetrics:
     dispatch_unique: int = 0
     windows_committed: int = 0
     windows_quarantined: int = 0
+    windows_partial: int = 0
+    sub_batches_committed: int = 0
+    sub_batches_failed: int = 0
+    sub_batches_quarantined: int = 0
     checkpoints: int = 0
     artifacts_cleaned: int = 0
     artifact_cleanup_failures: int = 0
@@ -75,8 +79,9 @@ class VisualEnrichmentMetrics:
         reuse_saved_ms = self.reused * mean_inference_ms
         accounted = self.reused + self.inferred + self.degraded + self.eligible_omitted
         aborted_pending = max(0, self.eligible - accounted) if action == "aborted" else 0
-        unaccounted = abs(self.eligible - (accounted + aborted_pending)) + abs(
-            self.chunks - (self.eligible + self.omitted - self.eligible_omitted)
+        unaccounted = float(
+            abs(self.eligible - (accounted + aborted_pending))
+            + abs(self.chunks - (self.eligible + self.omitted - self.eligible_omitted))
         )
         accounting = "square" if unaccounted == 0 else "mismatch"
         return (
@@ -99,13 +104,18 @@ class VisualEnrichmentMetrics:
             f"reference_inference_ms={mean_inference_ms:.1f} | "
             f"eligible_omitted={self.eligible_omitted} | aborted_pending={aborted_pending} | "
             f"accounting={accounting} | "
-            f"unaccounted={unaccounted} | cooldown_events={self.cooldown_events} | "
+            f"unaccounted={unaccounted:.1f} | cooldown_events={self.cooldown_events} | "
             f"cooldown_ms={self.cooldown_ms:.1f} | "
             f"cooldown_reasons={_render_counts(self.cooldown_reasons)} | "
             f"cooldown_budget_exhausted={self.cooldown_budget_exhausted} | "
             f"windows={windows} | window_size={window_size} | "
             f"windows_committed={self.windows_committed} | "
-            f"windows_quarantined={self.windows_quarantined} | checkpoints={self.checkpoints} | "
+            f"windows_quarantined={self.windows_quarantined} | "
+            f"windows_partial={self.windows_partial} | "
+            f"sub_batches_committed={self.sub_batches_committed} | "
+            f"sub_batches_failed={self.sub_batches_failed} | "
+            f"sub_batches_quarantined={self.sub_batches_quarantined} | "
+            f"checkpoints={self.checkpoints} | "
             f"dispatch_unique={self.dispatch_unique} | dedup_collapsed={self.dedup_collapsed} | "
             f"policy_overrides={self.policy_overrides} | "
             f"artifacts_cleaned={self.artifacts_cleaned} | "
@@ -182,6 +192,22 @@ class VisualEnrichmentTelemetry:
     def record_window_quarantined(self, tenant_id: str) -> None:
         with self._lock:
             self._metrics(tenant_id).windows_quarantined += 1
+
+    def record_window_partial(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).windows_partial += 1
+
+    def record_sub_batch_committed(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).sub_batches_committed += 1
+
+    def record_sub_batch_failed(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).sub_batches_failed += 1
+
+    def record_sub_batch_quarantined(self, tenant_id: str) -> None:
+        with self._lock:
+            self._metrics(tenant_id).sub_batches_quarantined += 1
 
     def record_checkpoint(self, tenant_id: str) -> None:
         with self._lock:

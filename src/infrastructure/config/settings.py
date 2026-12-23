@@ -109,6 +109,9 @@ class Settings(BaseSettings):
     ingestion_batch_size_extended: int = Field(default=10, ge=1)
     ingestion_max_retries: int = Field(default=3, ge=0)
     ingest_max_workers: int = Field(default=4, ge=1, le=32)
+    # Atomic persistence boundary inside a window (P3.A). Bounded to keep one
+    # durable record small; tests lower it to exercise resumption.
+    ingestion_sub_batch_size: int = Field(default=250, ge=1, le=1000)
 
     # --- Speech-to-Text ---
     stt_model_size: str = Field(default="base")

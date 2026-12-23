@@ -12,6 +12,11 @@ from src.infrastructure.adapters.pymupdf_adapter import PyMuPDFAdapter
 from src.infrastructure.adapters.qdrant_adapter import QdrantAdapter
 from src.infrastructure.adapters.stt_adapter import STTAdapter
 from src.infrastructure.config.settings import Settings
+from src.infrastructure.persistence.ingestion_manifest import (
+    FileCheckpointRegistry,
+    FileManifestStore,
+    ManifestIntegrityVerifier,
+)
 
 
 @dataclass
@@ -42,6 +47,7 @@ class CompositionRoot:
             model_size=self.settings.stt_model_size,
             device=self.settings.stt_device,
         )
+        manifest_store = FileManifestStore(self.settings)
 
         ingest_uc = IngestManualUseCase(
             extractor=extractor,
@@ -49,6 +55,9 @@ class CompositionRoot:
             embedding=embedding,
             settings=self.settings,
             llm_engine=llm if self.settings.ingest_vlm_enrichment_enabled else None,
+            manifest_store=manifest_store,
+            checkpoint_registry=FileCheckpointRegistry(manifest_store),
+            integrity_verifier=ManifestIntegrityVerifier(),
         )
         orchestrate_uc = OrchestrateAgentUseCase(
             llm_engine=llm,

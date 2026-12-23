@@ -35,3 +35,9 @@ class DataIncompleteError(DomainBaseError):
     """Se lanza cuando las precondiciones de un caso de uso no se cumplen."""
 
     pass
+
+
+class PersistenceIntegrityError(DomainBaseError):
+    """Estado durable corrupto o incoherente; aísla la ejecución afectada."""
+
+    pass

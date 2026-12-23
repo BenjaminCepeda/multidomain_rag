@@ -29,12 +29,6 @@ from src.domain.services.visual_coverage import (
 )
 from src.domain.services.visual_embedding import build_visual_embedding_text
 from src.domain.services.visual_intent import detect_visual_intent
-from src.domain.services.visual_template_filter import (
-    TemplateFilterConfig,
-    VisualAssetOccurrence,
-    plan_visual_gallery,
-    query_targets_identity,
-)
 from src.infrastructure.config.settings import Settings
 
 logger = logging.getLogger(__name__)
@@ -200,9 +194,7 @@ class OrchestrateAgentUseCase:
                     if visual_intent:
                         current_phase = "evidence"
                         evidence_start = time.perf_counter()
-                        visual_evidence = self._collect_visual_evidence(
-                            query_vector, candidates, payload.user_input
-                        )
+                        visual_evidence = self._collect_visual_evidence(query_vector, candidates)
                         evidence_seconds = time.perf_counter() - evidence_start
                     elif self._needs_visual_evidence(chunks):
                         # Degraded/low-density analytic visuals are not fully
@@ -211,9 +203,7 @@ class OrchestrateAgentUseCase:
                         # evidence for the UI/VLM evidence path.
                         current_phase = "evidence"
                         evidence_start = time.perf_counter()
-                        visual_evidence = self._collect_visual_evidence(
-                            query_vector, candidates, payload.user_input
-                        )
+                        visual_evidence = self._collect_visual_evidence(query_vector, candidates)
                         evidence_seconds = time.perf_counter() - evidence_start
                         logger.info(
                             "VISUAL_EVIDENCE | turn_id=%s | reason=visual_chunk_needs_evidence | "
@@ -315,9 +305,7 @@ class OrchestrateAgentUseCase:
 
                     current_phase = "evidence"
                     evidence_start = time.perf_counter()
-                    visual_evidence = self._collect_visual_evidence(
-                        query_vector, candidates, payload.user_input
-                    )
+                    visual_evidence = self._collect_visual_evidence(query_vector, candidates)
                     evidence_seconds = time.perf_counter() - evidence_start
 
                     if visual_evidence:
@@ -717,17 +705,14 @@ class OrchestrateAgentUseCase:
         self,
         query_vector: EmbeddingVector,
         chunks: Sequence[ManualChunk],
-        user_input: str,
     ) -> tuple[VisualEvidenceDTO, ...]:
-        """Return semantically relevant visual assets after template filtering.
+        """Return only visual assets that are semantically relevant to the query.
 
         Dedicated visual chunks are authoritative because they describe one
         specific figure. Page-level text chunks are used as a fallback only
         when the retrieved pool contains no visual chunk at all: mixing both
         sources would leak every figure drawn on a page regardless of topic.
-        Recurrence over distinct document pages discards only corroborated
-        template assets, and the final gallery is deduplicated by analysis
-        identity and capped to the multimodal budget.
+        Assets are deduplicated and capped to the multimodal budget.
         """
         assets_dir = self._settings.extracted_images_dir.resolve()
         limit = self._settings.vision_max_images_per_turn
@@ -790,116 +775,45 @@ class OrchestrateAgentUseCase:
                 candidates.append((score, chunk, resolved, thumbnail, vision))
 
         candidates.sort(key=lambda candidate: candidate[0], reverse=True)
-        occurrences = [
-            self._visual_occurrence(score, chunk, resolved, thumbnail, vision)
-            for score, chunk, resolved, thumbnail, vision in candidates
-        ]
-        plan = plan_visual_gallery(
-            occurrences,
-            TemplateFilterConfig(
-                page_ratio=self._settings.vision_template_page_ratio,
-                min_distinct_pages=self._settings.vision_template_min_distinct_pages,
-                small_scale_px=self._settings.vision_template_small_scale_px,
-                enabled=self._settings.vision_template_filter_enabled,
-            ),
-            intent_exception=query_targets_identity(user_input),
-            current_tenant=self._settings.tenant_id,
-        )
-        evidence = [
-            VisualEvidenceDTO(
-                image_path=occurrence.image_path,
-                image_title=occurrence.image_title,
-                document_title=occurrence.document_title,
-                page=occurrence.page,
-                thumbnail_path=occurrence.thumbnail_path,
-                original_path=occurrence.image_path,
-                vision_path=occurrence.vision_path,
+        top_score = best_score
+
+        evidence: list[VisualEvidenceDTO] = []
+        seen_paths: set[str] = set()
+        seen_hashes: set[str] = set()
+        for _score, chunk, resolved, thumbnail, vision in candidates:
+            resolved_key = str(resolved)
+            digest = chunk.metadata.get("image_sha256")
+            digest_key = str(digest) if digest else ""
+            if resolved_key in seen_paths or (digest_key and digest_key in seen_hashes):
+                continue
+            seen_paths.add(resolved_key)
+            if digest_key:
+                seen_hashes.add(digest_key)
+
+            evidence.append(
+                VisualEvidenceDTO(
+                    image_path=str(resolved),
+                    image_title=str(chunk.metadata.get("image_title") or ""),
+                    document_title=str(
+                        chunk.metadata.get("document_title") or chunk.metadata.get("source") or ""
+                    ),
+                    page=chunk.page,
+                    thumbnail_path=str(thumbnail or resolved),
+                    original_path=str(resolved),
+                    vision_path=str(vision) if vision is not None else None,
+                )
             )
-            for occurrence in plan.kept[:limit]
-        ]
+            if len(evidence) >= limit:
+                break
 
         logger.info(
-            "VISUAL_EVIDENCE | candidates=%d | selected=%d | top_score=%.3f | "
-            "min_similarity=%.2f | groups=%d | template_groups=%d | discarded_template=%d "
-            "| discarded_decorative=%d | discarded_deduplicated=%d | discarded_tenant=%d "
-            "| pages_unknown=%d | intent_exception=%s",
+            "VISUAL_EVIDENCE | candidates=%d | selected=%d | top_score=%.3f | min_similarity=%.2f",
             len(scored_chunks),
             len(evidence),
-            best_score,
+            top_score,
             min_similarity,
-            plan.groups,
-            plan.template_groups,
-            plan.discarded_template_ratio,
-            plan.discarded_decorative,
-            plan.discarded_deduplicated,
-            plan.discarded_tenant,
-            plan.pages_unknown,
-            plan.intent_exception,
         )
         return tuple(evidence)
-
-    def _visual_occurrence(
-        self,
-        score: float,
-        chunk: ManualChunk,
-        resolved: Path,
-        thumbnail: Path | None,
-        vision: Path | None,
-    ) -> VisualAssetOccurrence:
-        """Build one Zero-Log occurrence from a resolved asset and its chunk."""
-        return VisualAssetOccurrence(
-            tenant_id=str(chunk.metadata.get("tenant_id") or self._settings.tenant_id),
-            document_key=str(
-                chunk.metadata.get("document_id")
-                or chunk.metadata.get("source")
-                or chunk.metadata.get("filename")
-                or "unknown"
-            ),
-            asset_digest=str(
-                chunk.metadata.get("vision_sha256") or chunk.metadata.get("image_sha256") or ""
-            ),
-            image_path=str(resolved),
-            thumbnail_path=str(thumbnail or resolved),
-            vision_path=str(vision) if vision is not None else None,
-            page=max(1, int(chunk.page)),
-            document_pages=self._metadata_int(chunk, "document_page_count"),
-            visual_kind=str(chunk.metadata.get("visual_kind") or ""),
-            visual_treatment=str(chunk.metadata.get("visual_treatment") or ""),
-            width=self._metadata_int(chunk, "vision_width", "original_width"),
-            height=self._metadata_int(chunk, "vision_height", "original_height"),
-            page_height=self._metadata_float(chunk, "page_height"),
-            image_top=self._metadata_float(chunk, "image_top"),
-            image_bottom=self._metadata_float(chunk, "image_bottom"),
-            score=score,
-            image_title=str(chunk.metadata.get("image_title") or ""),
-            document_title=str(
-                chunk.metadata.get("document_title") or chunk.metadata.get("source") or ""
-            ),
-        )
-
-    @staticmethod
-    def _metadata_int(chunk: ManualChunk, *keys: str) -> int:
-        for key in keys:
-            raw = chunk.metadata.get(key)
-            if raw is None or isinstance(raw, bool):
-                continue
-            try:
-                return int(float(raw))
-            except (TypeError, ValueError):
-                continue
-        return 0
-
-    @staticmethod
-    def _metadata_float(chunk: ManualChunk, *keys: str) -> float:
-        for key in keys:
-            raw = chunk.metadata.get(key)
-            if raw is None or isinstance(raw, bool):
-                continue
-            try:
-                return float(raw)
-            except (TypeError, ValueError):
-                continue
-        return 0.0
 
     @staticmethod
     def _chunk_image_paths(chunk: ManualChunk) -> list[str]:

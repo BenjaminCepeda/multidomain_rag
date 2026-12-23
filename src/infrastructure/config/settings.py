@@ -75,11 +75,6 @@ class Settings(BaseSettings):
     # context so visual chunks ranked below the top-k can still be considered.
     vision_evidence_min_similarity: float = Field(default=0.55, ge=0.0, le=1.0)
     vision_evidence_candidate_limit: int = Field(default=24, ge=4, le=100)
-    # Template-logo recurrence filter for the analytic visual gallery (P3.D).
-    vision_template_filter_enabled: bool = Field(default=True)
-    vision_template_page_ratio: float = Field(default=0.5, gt=0.0, le=1.0)
-    vision_template_min_distinct_pages: int = Field(default=3, ge=1)
-    vision_template_small_scale_px: int = Field(default=96, ge=1)
 
     # --- FILES PRECESSED PATHS ---
     data_files_path: str = Field(default="./data")

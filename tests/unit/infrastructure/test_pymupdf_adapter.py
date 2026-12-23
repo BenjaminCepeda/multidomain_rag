@@ -285,20 +285,3 @@ def test_visual_formula_chunk_contains_structured_metadata(tmp_path: Path) -> No
 
     assert visual.metadata["visual_kind"] == "formula"
     assert "latex" in visual.metadata
-
-
-def test_chunks_carry_document_page_count_and_visual_geometry(tmp_path: Path) -> None:
-    pdf_path = tmp_path / "geometry.pdf"
-    _make_pdf(pdf_path, "Geometry")
-    settings = _settings(tmp_path)
-
-    chunks = PyMuPDFAdapter(settings).extract_chunks(str(pdf_path))
-    visuals = [chunk for chunk in chunks if chunk.is_visual]
-    texts = [chunk for chunk in chunks if not chunk.is_visual]
-
-    assert len(visuals) == 1
-    visual_metadata = visuals[0].metadata
-    assert visual_metadata["document_page_count"] == 1
-    assert float(visual_metadata["page_height"]) > 0.0
-    assert float(visual_metadata["image_bottom"]) > float(visual_metadata["image_top"])
-    assert all(chunk.metadata["document_page_count"] == 1 for chunk in texts)

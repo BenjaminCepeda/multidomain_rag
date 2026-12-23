@@ -416,7 +416,6 @@ class PyMuPDFAdapter(IDocumentExtractor):
         document_title, document_context_summary, prefetched = self._build_document_profile(
             doc, file_name
         )
-        document_page_count = len(doc)
 
         images_dir = self._settings.extracted_images_dir
         images_dir.mkdir(parents=True, exist_ok=True)
@@ -463,7 +462,6 @@ class PyMuPDFAdapter(IDocumentExtractor):
                         "document_name": file_name,
                         "document_title": document_title,
                         "file_hash": file_hash,
-                        "document_page_count": document_page_count,
                     }
                     if images:
                         metadata["image_paths"] = "|".join(image.path for image in images)
@@ -509,8 +507,6 @@ class PyMuPDFAdapter(IDocumentExtractor):
                         previous_text=previous_text,
                         page_heading=page_heading,
                         table_markdown=page_table_markdown,
-                        document_page_count=document_page_count,
-                        page_height=float(page.rect.height),
                     )
                 )
 
@@ -885,8 +881,6 @@ class PyMuPDFAdapter(IDocumentExtractor):
         previous_text: str,
         page_heading: str,
         table_markdown: str | None = None,
-        document_page_count: int = 0,
-        page_height: float = 0.0,
     ) -> ManualChunk:
         image_title = image.title or page_heading or f"Imagen en la pagina {page_number}"
         surrounding = _surrounding_context(
@@ -992,10 +986,6 @@ class PyMuPDFAdapter(IDocumentExtractor):
             "image_sha256": image.image_sha256,
             "original_width": image.original_width,
             "original_height": image.original_height,
-            "document_page_count": document_page_count,
-            "page_height": page_height,
-            "image_top": float(image.top or 0.0),
-            "image_bottom": float(image.bottom or 0.0),
         }
         if image.vision_path:
             metadata["vision_path"] = image.vision_path

@@ -4,16 +4,25 @@
 import logging
 import os
 import time
-from collections.abc import Callable
+import uuid
+from collections import Counter
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from threading import Lock
 
 from src.application.dtos.ingestion_dtos import IngestionRequestDTO, IngestionResultDTO
-from src.domain.exceptions.core_errors import LLMInferenceError
+from src.domain.exceptions.core_errors import LLMInferenceError, PersistenceIntegrityError
 from src.domain.models.document import ManualChunk
+from src.domain.models.embedding import EmbeddingVector
 from src.domain.models.telemetry import LLMCallMetrics
 from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.ports.embedding_service import IEmbeddingService
+from src.domain.ports.ingestion_manifest import (
+    ICheckpointRegistry,
+    IManifestIntegrityVerifier,
+    IManifestLifecycle,
+)
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
 from src.domain.ports.visual_enrichment_cache import (
@@ -22,6 +31,31 @@ from src.domain.ports.visual_enrichment_cache import (
 )
 from src.domain.services import visual_enrichment_policy as enrichment_policy
 from src.domain.services.file_fingerprint import compute_file_sha256
+from src.domain.services.hierarchical_persistence import (
+    COMMIT_COMMITTED,
+    COMMIT_FAILED,
+    COMMIT_QUARANTINED,
+    MATURITY_DEGRADED,
+    MATURITY_ENRICHED,
+    MATURITY_PLAIN,
+    MATURITY_REUSED,
+    RUN_COMPLETED,
+    RUN_QUARANTINED,
+    WINDOW_COMMITTED,
+    WINDOW_PARTIAL,
+    WINDOW_QUARANTINED,
+    IngestionRunManifest,
+    ManifestHeader,
+    ResumePlan,
+    SubBatchIdentity,
+    SubBatchRecord,
+    VisualMaturityLedger,
+    WindowResume,
+    build_run_id,
+    compute_source_digest,
+    plan_resume,
+    verify_manifest,
+)
 from src.domain.services.visual_enrichment import (
     apply_visual_enrichment,
     enrich_visual_representation,
@@ -51,6 +85,34 @@ logger = logging.getLogger(__name__)
 MICRO_BATCH_SIZE = 250
 
 
+@dataclass(frozen=True, slots=True)
+class FileProcessingOutcome:
+    """Per-file result with closed maturity and stage timings."""
+
+    path: str
+    chunks: list[ManualChunk]
+    chunk_count: int
+    images_count: int
+    degraded_count: int
+    resumed_units: int
+    extraction_seconds: float
+    enrichment_seconds: float
+    maturity: dict[str, str]
+
+
+@dataclass(slots=True)
+class CommitOutcome:
+    """Aggregated durable-commit result for one window."""
+
+    indexed: int = 0
+    embed_seconds: float = 0.0
+    upsert_seconds: float = 0.0
+    checkpoint_seconds: float = 0.0
+    sub_batches_committed: int = 0
+    sub_batches_failed: int = 0
+    sub_batches_quarantined: int = 0
+
+
 class IngestManualUseCase:
     """Use case responsible for processing and indexing technical manuals."""
 
@@ -65,16 +127,25 @@ class IngestManualUseCase:
         visual_enrichment_guard: VisualEnrichmentGuard | None = None,
         visual_enrichment_pacer: VisualEnrichmentPacer | None = None,
         visual_enrichment_admission: VisualEnrichmentAdmission | None = None,
+        manifest_store: IManifestLifecycle | None = None,
+        checkpoint_registry: ICheckpointRegistry | None = None,
+        integrity_verifier: IManifestIntegrityVerifier | None = None,
     ) -> None:
         self._extractor: IDocumentExtractor = extractor
         self._repository: IVectorRepository = repository
         self._embedding: IEmbeddingService = embedding
         self._settings = settings or Settings()
         self._max_workers = int(getattr(self._settings, "ingest_max_workers", 4))
+        self._sub_batch_size = max(
+            1, int(getattr(self._settings, "ingestion_sub_batch_size", MICRO_BATCH_SIZE))
+        )
         self._llm_engine = llm_engine
         self._visual_guard = visual_enrichment_guard
         self._visual_pacer = visual_enrichment_pacer
         self._visual_admission = visual_enrichment_admission
+        self._manifest_store = manifest_store
+        self._checkpoint_registry = checkpoint_registry
+        self._integrity_verifier = integrity_verifier
         self._reference_inference_ms: dict[str, float] = {}
         self._visual_cache: IVisualEnrichmentCache | None = (
             visual_enrichment_cache
@@ -155,71 +226,172 @@ class IngestManualUseCase:
     def _commit_window(
         self,
         window_chunks: list[ManualChunk],
+        maturity: Mapping[str, str],
         telemetry: VisualEnrichmentTelemetry,
         tenant_id: str,
         run_id: str,
         window_index: int,
         window_count: int,
-    ) -> tuple[int, float, float, float]:
-        """Persist one clean window atomically and emit its immutable checkpoint.
+        *,
+        resume: WindowResume | None = None,
+        manifest: IngestionRunManifest | None = None,
+    ) -> tuple[CommitOutcome, IngestionRunManifest | None]:
+        """Persist one window as durable sub-batches and report closed transitions.
 
-        ``windows_committed`` and ``checkpoints`` advance together, once per
-        clean consolidated window. On abort the active window and any later
-        ones are never persisted, while checkpoints already emitted for earlier
-        windows remain valid; a quarantined (degraded) window is not committed.
-        A micro-batch failure still commits the window with fewer persisted
-        chunks, so ``requested`` is emitted to make that partial outcome visible
-        (bounded follow-up for P3).
+        Each sub-batch is the atomic resumption boundary: embed, idempotent upsert
+        by chunk id, then a durable manifest record. A failed sub-batch stays in
+        the manifest and is retried later (``retry_of`` supersedes it), so one
+        failure neither aborts the document nor loses already committed units.
+        A degraded or non-square sub-batch is quarantined and never trusted.
+        ``windows_committed`` counts only fully committed windows; checkpoints
+        count committed sub-batches.
 
-        Returns ``(indexed, embed_seconds, upsert_seconds, checkpoint_seconds)``
-        where the last value covers the whole window consolidation.
+        Returns the aggregated outcome and the updated in-memory manifest.
         """
+        outcome = CommitOutcome()
+        if not window_chunks:
+            return outcome, manifest
         commit_started = time.perf_counter()
-        indexed = 0
-        embed_seconds = 0.0
-        upsert_seconds = 0.0
-        for start in range(0, len(window_chunks), MICRO_BATCH_SIZE):
-            batch = window_chunks[start : start + MICRO_BATCH_SIZE]
+        attempt = resume.attempt if resume is not None else 0
+        next_index = resume.next_sub_batch_index if resume is not None else 0
+        retry_ceiling = (
+            max(resume.retry_targets) if resume is not None and resume.retry_targets else None
+        )
+        for offset, start in enumerate(range(0, len(window_chunks), self._sub_batch_size)):
+            batch = window_chunks[start : start + self._sub_batch_size]
+            sub_index = next_index + offset
+            retry_of = retry_ceiling if offset == 0 else None
+            persisted = 0
+            state = COMMIT_COMMITTED
+            error: Exception | None = None
+            vectors: list[EmbeddingVector] = []
+            embed_started = time.perf_counter()
             try:
-                embed_started = time.perf_counter()
                 vectors = self._embedding.embed_chunks(batch)
-                embed_seconds += time.perf_counter() - embed_started
-                upsert_started = time.perf_counter()
-                self._repository.upsert(batch, vectors)
-                upsert_seconds += time.perf_counter() - upsert_started
-                indexed += len(batch)
             except Exception as exc:
-                logger.error("INGEST_UPSERT | action=failed | error_type=%s", type(exc).__name__)
-                continue
-        checkpoint = VisualEnrichmentCheckpoint(
-            tenant_id=tenant_id,
-            run_id=run_id,
-            window_index=window_index,
-            window_count=window_count,
-            chunks_persisted=indexed,
-        )
-        checkpoint_started = time.perf_counter()
-        telemetry.record_window_committed(tenant_id)
-        telemetry.record_checkpoint(tenant_id)
-        persist_ms = (embed_seconds + upsert_seconds) * 1000.0
-        emit_ms = (time.perf_counter() - checkpoint_started) * 1000.0
+                error = exc
+            outcome.embed_seconds += time.perf_counter() - embed_started
+            if error is None:
+                upsert_started = time.perf_counter()
+                try:
+                    self._repository.upsert(batch, vectors)
+                    persisted = len(batch)
+                except Exception as exc:
+                    error = exc
+                finally:
+                    outcome.upsert_seconds += time.perf_counter() - upsert_started
+            if error is not None:
+                state = COMMIT_FAILED
+                logger.error("INGEST_UPSERT | action=failed | error_type=%s", type(error).__name__)
+
+            counts: Counter[str] = Counter(
+                maturity.get(str(chunk.chunk_id), MATURITY_PLAIN) for chunk in batch
+            )
+            ledger = VisualMaturityLedger.from_mapping(dict(counts))
+            if state == COMMIT_FAILED:
+                # Nothing was made durable: non-degraded units are pending for
+                # the next attempt even if enrichment already succeeded.
+                ledger = VisualMaturityLedger(
+                    degraded=ledger.degraded,
+                    pending=max(0, len(batch) - ledger.degraded),
+                )
+            chunk_ids = tuple(str(chunk.chunk_id) for chunk in batch)
+            identity = SubBatchIdentity(
+                tenant_id=tenant_id,
+                run_id=run_id,
+                window_index=window_index,
+                attempt=attempt,
+                sub_batch_index=sub_index,
+            )
+            record = SubBatchRecord.create(
+                identity=identity,
+                chunk_ids=chunk_ids,
+                persisted=persisted,
+                maturity=ledger,
+                state=state,
+                retry_of=retry_of,
+            )
+            if record.state == COMMIT_COMMITTED and (not record.is_square or record.pending):
+                record = SubBatchRecord.create(
+                    identity=identity,
+                    chunk_ids=chunk_ids,
+                    persisted=persisted,
+                    maturity=ledger,
+                    state=COMMIT_QUARANTINED,
+                    retry_of=retry_of,
+                )
+            durable = True
+            if manifest is not None:
+                try:
+                    if record.state == COMMIT_COMMITTED and self._checkpoint_registry is not None:
+                        self._checkpoint_registry.register(record)
+                    elif self._manifest_store is not None:
+                        self._manifest_store.append_record(record)
+                    manifest = manifest.with_record(record)
+                except Exception as exc:
+                    durable = False
+                    logger.error(
+                        "INGEST_MANIFEST | action=append_failed | error_type=%s",
+                        type(exc).__name__,
+                    )
+            if record.state == COMMIT_COMMITTED and durable:
+                outcome.sub_batches_committed += 1
+                outcome.indexed += record.persisted
+                telemetry.record_sub_batch_committed(tenant_id)
+                telemetry.record_checkpoint(tenant_id)
+            elif record.state == COMMIT_QUARANTINED:
+                outcome.sub_batches_quarantined += 1
+                telemetry.record_sub_batch_quarantined(tenant_id)
+            else:
+                outcome.sub_batches_failed += 1
+                telemetry.record_sub_batch_failed(tenant_id)
+
+        if outcome.sub_batches_quarantined:
+            telemetry.record_window_quarantined(tenant_id)
+            window_state = WINDOW_QUARANTINED
+        elif outcome.sub_batches_failed:
+            telemetry.record_window_partial(tenant_id)
+            window_state = WINDOW_PARTIAL
+        else:
+            telemetry.record_window_committed(tenant_id)
+            window_state = WINDOW_COMMITTED
+            checkpoint = VisualEnrichmentCheckpoint(
+                tenant_id=tenant_id,
+                run_id=run_id,
+                window_index=window_index,
+                window_count=window_count,
+                chunks_persisted=outcome.indexed,
+            )
+            logger.info(
+                "VISUAL_ENRICHMENT_CHECKPOINT | run_id=%s | window_index=%d | window_count=%d "
+                "| chunks=%d | requested=%d | degraded_persisted=%d | accounting=%s",
+                checkpoint.run_id,
+                checkpoint.window_index,
+                checkpoint.window_count,
+                checkpoint.chunks_persisted,
+                len(window_chunks),
+                checkpoint.degraded_persisted,
+                checkpoint.accounting,
+            )
+        outcome.checkpoint_seconds = time.perf_counter() - commit_started
         logger.info(
-            "VISUAL_ENRICHMENT_CHECKPOINT | run_id=%s | window_index=%d | window_count=%d "
-            "| chunks=%d | requested=%d | degraded_persisted=%d | accounting=%s "
-            "| persist_ms=%.1f | emit_ms=%.1f",
-            checkpoint.run_id,
-            checkpoint.window_index,
-            checkpoint.window_count,
-            checkpoint.chunks_persisted,
+            "VISUAL_ENRICHMENT_WINDOW | state=%s | window_index=%d | window_count=%d "
+            "| requested=%d | persisted=%d | failed=%d | quarantined=%d | sub_batches=%d "
+            "| checkpoint_ms=%.1f",
+            window_state,
+            window_index,
+            window_count,
             len(window_chunks),
-            checkpoint.degraded_persisted,
-            checkpoint.accounting,
-            persist_ms,
-            emit_ms,
+            outcome.indexed,
+            outcome.sub_batches_failed,
+            outcome.sub_batches_quarantined,
+            outcome.sub_batches_committed
+            + outcome.sub_batches_failed
+            + outcome.sub_batches_quarantined,
+            outcome.checkpoint_seconds * 1000.0,
         )
-        consolidation_ms = (time.perf_counter() - commit_started) * 1000.0
-        telemetry.record_checkpoint_consolidation(tenant_id, consolidation_ms)
-        return indexed, embed_seconds, upsert_seconds, consolidation_ms / 1000.0
+        telemetry.record_checkpoint_consolidation(tenant_id, outcome.checkpoint_seconds * 1000.0)
+        return outcome, manifest
 
     def _enrich_visual_chunks(
         self,
@@ -230,15 +402,18 @@ class IngestManualUseCase:
         pacer: VisualEnrichmentPacer | None,
         admission: VisualEnrichmentAdmission,
         window_representations: dict[VisualEnrichmentCacheKey, dict[str, object]],
-    ) -> tuple[list[ManualChunk], int]:
+    ) -> tuple[list[ManualChunk], int, dict[str, str]]:
         """Enrich eligible visual chunks with identity admission, reuse and containment.
 
         Canonical duplicates collapse before any VLM call. Cache reuse and collapsed
         duplicates are neutral for both the availability streak and the latency
         moving average. Degraded outcomes never enter the cache or window reuse map.
+        Returns the enriched chunks, the degraded count and the closed visual
+        maturity of every returned unit (``plain|enriched|reused|degraded``).
         """
+        maturity: dict[str, str] = {str(chunk.chunk_id): MATURITY_PLAIN for chunk in chunks}
         if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
-            return chunks, 0
+            return chunks, 0, maturity
 
         enriched: list[ManualChunk] = []
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
@@ -299,6 +474,7 @@ class IngestManualUseCase:
                 if representation is not None:
                     elapsed_ms = (time.perf_counter() - call_started) * 1000
                     telemetry.record_reuse(tenant_id, elapsed_ms)
+                    maturity[str(chunk.chunk_id)] = MATURITY_REUSED
                     logger.info(
                         "VISUAL_ENRICHMENT | kind=%s | source=cache | action=enriched | "
                         "reason=duplicate | elapsed_ms=%.1f",
@@ -331,6 +507,7 @@ class IngestManualUseCase:
                     window_representations[cache_key] = representation
                     result_chunk = apply_visual_enrichment(chunk, representation)
                     telemetry.record_reuse(tenant_id, (time.perf_counter() - call_started) * 1000)
+                    maturity[str(chunk.chunk_id)] = MATURITY_REUSED
                     logger.info(
                         "VISUAL_ENRICHMENT | kind=%s | source=cache | action=enriched | "
                         "reason=none | elapsed_ms=%.1f",
@@ -393,10 +570,12 @@ class IngestManualUseCase:
                 )
                 if degraded:
                     degraded_count += 1
+                    maturity[str(chunk.chunk_id)] = MATURITY_DEGRADED
                     telemetry.record_cache_store_skipped_degraded(tenant_id)
                     if pacer is not None:
                         pacer.record_degraded_outcome(tenant_id, reason_code, latency_ms)
                 else:
+                    maturity[str(chunk.chunk_id)] = MATURITY_ENRICHED
                     window_representations[cache_key] = representation
                     if pacer is not None:
                         pacer.record_effective_inference(tenant_id, latency_ms)
@@ -442,7 +621,7 @@ class IngestManualUseCase:
                 )
                 enriched.append(chunk)
 
-        return enriched, degraded_count
+        return enriched, degraded_count, maturity
 
     def _process_file(
         self,
@@ -455,12 +634,23 @@ class IngestManualUseCase:
         admission: VisualEnrichmentAdmission,
         window_representations: dict[VisualEnrichmentCacheKey, dict[str, object]],
         window_all_chunks: list[ManualChunk],
-    ) -> tuple[str, list[ManualChunk], int, int, int]:
+        committed_ids: frozenset[str] = frozenset(),
+    ) -> FileProcessingOutcome:
         images_count = 0
         try:
+            extraction_started = time.perf_counter()
             chunks = self._extractor.extract_chunks(path_str, file_hash=file_hash)
+            extraction_seconds = time.perf_counter() - extraction_started
+            resumed_units = 0
+            if committed_ids:
+                pending = [chunk for chunk in chunks if str(chunk.chunk_id) not in committed_ids]
+                resumed_units = len(chunks) - len(pending)
+                chunks = pending
+            # Only units still in flight may own freshly derived artifacts;
+            # committed derivatives stay referenced by the vector store.
             window_all_chunks.extend(chunks)
-            chunks, window_degraded = self._enrich_visual_chunks(
+            enrichment_started = time.perf_counter()
+            chunks, window_degraded, maturity = self._enrich_visual_chunks(
                 chunks,
                 guard=guard,
                 telemetry=telemetry,
@@ -468,6 +658,7 @@ class IngestManualUseCase:
                 admission=admission,
                 window_representations=window_representations,
             )
+            enrichment_seconds = time.perf_counter() - enrichment_started
             for c in chunks:
                 try:
                     if not c.is_visual:
@@ -477,7 +668,17 @@ class IngestManualUseCase:
                         images_count += len([p for p in img_paths.split("|") if p])
                 except Exception as exc:
                     logger.warning("IMG_COUNT | action=skipped | error_type=%s", type(exc).__name__)
-            return path_str, chunks, len(chunks), images_count, window_degraded
+            return FileProcessingOutcome(
+                path=path_str,
+                chunks=chunks,
+                chunk_count=len(chunks),
+                images_count=images_count,
+                degraded_count=window_degraded,
+                resumed_units=resumed_units,
+                extraction_seconds=extraction_seconds,
+                enrichment_seconds=enrichment_seconds,
+                maturity=maturity,
+            )
         except Exception as e:
             logger.error(
                 "INGEST_ERROR | source=%s | error_type=%s",
@@ -532,21 +733,25 @@ class IngestManualUseCase:
         controlled_exceptions = 0
         start_time = time.perf_counter()
         extract_seconds = 0.0
+        extract_base_seconds = 0.0
+        enrich_seconds = 0.0
         embed_seconds = 0.0
         upsert_seconds = 0.0
         checkpoint_seconds = 0.0
         telemetry_seconds = 0.0
+        resumed_units = 0
+        sub_batches_committed = 0
+        sub_batches_failed = 0
+        sub_batches_quarantined = 0
         embedded_chars = 0
         lock = Lock()
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
         guard = self._visual_guard if self._visual_guard is not None else VisualEnrichmentGuard()
         pacer = self._visual_pacer if self._visual_pacer is not None else self._build_pacer()
-        admission = (
-            self._visual_admission
-            if self._visual_admission is not None
-            else VisualEnrichmentAdmission()
-        )
-        run_id = admission.run_id
+        admission = self._visual_admission
+        run_id = admission.run_id if admission is not None else ""
+        manifest: IngestionRunManifest | None = None
+        resume = ResumePlan()
         pacer.start_batch(tenant_id)
         telemetry = VisualEnrichmentTelemetry()
         reference_inference_ms = self._reference_inference_ms.get(tenant_id, 0.0)
@@ -613,24 +818,103 @@ class IngestManualUseCase:
         skipped_duplicates = 0
         paths_to_process: list[str] = []
         file_hashes: dict[str, str] = {}
-        seen_hashes: set[str] = set()
 
         for pstr in valid_paths:
             try:
-                file_hash = compute_file_sha256(pstr)
+                file_hashes[pstr] = compute_file_sha256(pstr)
             except OSError as exc:
                 logger.warning("INGEST_HASH | action=failed | error_type=%s", type(exc).__name__)
                 controlled_exceptions += 1
                 failed_files.append(pstr)
-                continue
 
-            file_hashes[pstr] = file_hash
+        if self._manifest_store is not None and file_hashes:
+            content_hashes = tuple(sorted(set(file_hashes.values())))
+            policy_version = enrichment_policy.VLM_ENRICHMENT_POLICY_VERSION
+            transform_version = str(enrichment_policy.VISUAL_TRANSFORM_VERSION)
+            base_run_id = build_run_id(
+                tenant_id,
+                content_hashes,
+                policy_version=policy_version,
+                transform_version=transform_version,
+            )
+            run_id = admission.run_id if admission is not None else base_run_id
+            expected_digest = compute_source_digest(content_hashes)
+            try:
+                manifest = self._manifest_store.load(tenant_id, run_id)
+            except PersistenceIntegrityError:
+                logger.warning("INGEST_MANIFEST | action=quarantined | reason=corrupt_state")
+                manifest = None
+            if manifest is not None and (
+                manifest.terminal_state == RUN_QUARANTINED
+                or manifest.header.source_digest != expected_digest
+                or manifest.header.policy_version != policy_version
+                or manifest.header.transform_version != transform_version
+            ):
+                logger.warning(
+                    "INGEST_MANIFEST | action=quarantined | reason=%s",
+                    "terminal" if manifest.terminal_state == RUN_QUARANTINED else "identity",
+                )
+                manifest = None
+                run_id = f"{base_run_id}-q{uuid.uuid4().hex[:6]}"
+            if manifest is not None:
+                report = (
+                    self._integrity_verifier.verify(manifest)
+                    if self._integrity_verifier is not None
+                    else verify_manifest(manifest)
+                )
+                if not report.is_valid:
+                    logger.warning("INGEST_MANIFEST | action=quarantined | reason=%s", report.state)
+                    try:
+                        self._manifest_store.close_run(tenant_id, run_id, RUN_QUARANTINED)
+                    except Exception as exc:
+                        logger.warning(
+                            "INGEST_MANIFEST | action=close_failed | error_type=%s",
+                            type(exc).__name__,
+                        )
+                    manifest = None
+                    run_id = f"{base_run_id}-q{uuid.uuid4().hex[:6]}"
+            if manifest is None:
+                header = ManifestHeader(
+                    tenant_id=tenant_id,
+                    run_id=run_id,
+                    source_digest=expected_digest,
+                    policy_version=policy_version,
+                    transform_version=transform_version,
+                )
+                self._manifest_store.save_header(header)
+                manifest = IngestionRunManifest(header=header)
+                logger.info("INGEST_MANIFEST | action=started | records=0")
+            else:
+                logger.info(
+                    "INGEST_MANIFEST | action=loaded | terminal=%s | records=%d",
+                    manifest.terminal_state or "none",
+                    len(manifest.latest_records()),
+                )
+            resume = plan_resume(manifest)
+            logger.info(
+                "INGEST_MANIFEST | action=resumed | windows=%d | committed_units=%d "
+                "| quarantined_windows=%d | retry_targets=%d",
+                len(resume.windows),
+                len(resume.committed_chunk_ids),
+                len(resume.quarantined_windows),
+                sum(len(window.retry_targets) for window in resume.windows),
+            )
+
+        if admission is None:
+            admission = VisualEnrichmentAdmission(run_id=run_id or None)
+        run_id = admission.run_id
+        requires_resume = manifest is not None and any(
+            window.state != WINDOW_COMMITTED for window in manifest.windows()
+        )
+
+        seen_hashes: set[str] = set()
+        for pstr in valid_paths:
+            file_hash = file_hashes.get(pstr)
+            if file_hash is None:
+                continue
             if file_hash in seen_hashes:
                 skipped_duplicates += 1
-                logger.info(
-                    "INGEST_SKIP | action=duplicate_in_request | file_hash=%s",
-                    file_hash[:12],
-                )
+                logger.info("INGEST_SKIP | action=duplicate_in_request")
                 continue
             seen_hashes.add(file_hash)
 
@@ -643,12 +927,9 @@ class IngestManualUseCase:
                 )
                 already_indexed = False
 
-            if already_indexed:
+            if already_indexed and not requires_resume:
                 skipped_duplicates += 1
-                logger.info(
-                    "INGEST_SKIP | action=already_indexed | file_hash=%s",
-                    file_hash[:12],
-                )
+                logger.info("INGEST_SKIP | action=already_indexed")
                 continue
             paths_to_process.append(pstr)
 
@@ -681,6 +962,7 @@ class IngestManualUseCase:
                     window_workers = min(self._effective_max_workers(), len(window_paths))
                     window_chunks = []
                     window_degraded = 0
+                    window_maturity: dict[str, str] = {}
                     window_representations: dict[VisualEnrichmentCacheKey, dict[str, object]] = {}
                     window_all_chunks: list[ManualChunk] = []
                     with ThreadPoolExecutor(max_workers=window_workers) as executor:
@@ -695,23 +977,28 @@ class IngestManualUseCase:
                                 admission=admission,
                                 window_representations=window_representations,
                                 window_all_chunks=window_all_chunks,
+                                committed_ids=resume.committed_chunk_ids,
                             ): p
                             for p in window_paths
                         }
                         for fut in as_completed(futures):
                             path_str = futures[fut]
                             try:
-                                path_res, chunks, c_count, i_count, deg_count = fut.result()
+                                outcome = fut.result()
                                 with lock:
-                                    file_success[path_res] = True
-                                    window_chunks.extend(chunks)
-                                    all_chunks.extend(chunks)
-                                    total_images += i_count
-                                    window_degraded += deg_count
+                                    file_success[outcome.path] = True
+                                    window_chunks.extend(outcome.chunks)
+                                    all_chunks.extend(outcome.chunks)
+                                    total_images += outcome.images_count
+                                    window_degraded += outcome.degraded_count
+                                    extract_base_seconds += outcome.extraction_seconds
+                                    enrich_seconds += outcome.enrichment_seconds
+                                    resumed_units += outcome.resumed_units
+                                    window_maturity.update(outcome.maturity)
                                 logger.info(
                                     "INGEST_EXTRACT | source=%s | chunks=%d",
-                                    os.path.basename(path_res),
-                                    c_count,
+                                    os.path.basename(outcome.path),
+                                    outcome.chunk_count,
                                 )
                             except LLMInferenceError:
                                 for pending in futures:
@@ -743,18 +1030,24 @@ class IngestManualUseCase:
                         continue
 
                     confirmed_chunks.extend(window_chunks)
-                    added, e_seconds, u_seconds, c_seconds = self._commit_window(
+                    commit, manifest = self._commit_window(
                         window_chunks,
+                        window_maturity,
                         telemetry,
                         tenant_id,
                         run_id,
                         window_index,
                         windows,
+                        resume=resume.for_window(window_index),
+                        manifest=manifest,
                     )
-                    indexed_chunks += added
-                    embed_seconds += e_seconds
-                    upsert_seconds += u_seconds
-                    checkpoint_seconds += c_seconds
+                    indexed_chunks += commit.indexed
+                    embed_seconds += commit.embed_seconds
+                    upsert_seconds += commit.upsert_seconds
+                    checkpoint_seconds += commit.checkpoint_seconds
+                    sub_batches_committed += commit.sub_batches_committed
+                    sub_batches_failed += commit.sub_batches_failed
+                    sub_batches_quarantined += commit.sub_batches_quarantined
                     embedded_chars += sum(len(c.embedding_input) for c in window_chunks)
                     if progress_callback:
                         progress_callback(
@@ -782,6 +1075,8 @@ class IngestManualUseCase:
                     )
                 )
                 telemetry_seconds += time.perf_counter() - summary_started
+                if manifest is not None:
+                    logger.info("INGEST_MANIFEST | action=left_open | reason=aborted")
                 raise
             if quarantined_chunks:
                 self._cleanup_artifacts(
@@ -804,6 +1099,22 @@ class IngestManualUseCase:
             observed = telemetry.effective_inference_ms(tenant_id)
             if observed is not None:
                 self._reference_inference_ms[tenant_id] = observed
+            if manifest is not None and self._manifest_store is not None:
+                if sub_batches_failed == 0 and sub_batches_quarantined == 0:
+                    try:
+                        self._manifest_store.close_run(tenant_id, run_id, RUN_COMPLETED)
+                    except Exception as exc:
+                        logger.warning(
+                            "INGEST_MANIFEST | action=close_failed | error_type=%s",
+                            type(exc).__name__,
+                        )
+                else:
+                    logger.info(
+                        "INGEST_MANIFEST | action=left_open | reason=uncommitted_units "
+                        "| failed=%d | quarantined=%d",
+                        sub_batches_failed,
+                        sub_batches_quarantined,
+                    )
             extract_seconds = time.perf_counter() - extract_started
 
         visual_chunks = sum(1 for chunk in all_chunks if chunk.is_visual)
@@ -814,17 +1125,26 @@ class IngestManualUseCase:
         documents_processed = sum(1 for v in file_success.values() if v)
         duration_seconds = time.perf_counter() - start_time
         logger.info(
-            "INGEST_METRICS | total_s=%.3f | extract_s=%.3f | embed_s=%.3f | upsert_s=%.3f "
-            "| checkpoint_s=%.3f | telemetry_s=%.3f "
+            "INGEST_METRICS | total_s=%.3f | extract_s=%.3f | extract_base_s=%.3f "
+            "| enrich_s=%.3f | reindex_s=%.3f | embed_s=%.3f | upsert_s=%.3f "
+            "| checkpoint_s=%.3f | telemetry_s=%.3f | resumed_units=%d "
+            "| sub_batches_committed=%d | sub_batches_failed=%d | sub_batches_quarantined=%d "
             "| files_ok=%d | files_fail=%d | skipped_duplicates=%d | chunks=%d | visuals=%d "
             "| images=%d | embedded_chars=%d | micro_batch_size=%d | embed_batch_size=%d "
             "| exceptions=%d",
             duration_seconds,
             extract_seconds,
+            extract_base_seconds,
+            enrich_seconds,
+            embed_seconds + upsert_seconds,
             embed_seconds,
             upsert_seconds,
             checkpoint_seconds,
             telemetry_seconds,
+            resumed_units,
+            sub_batches_committed,
+            sub_batches_failed,
+            sub_batches_quarantined,
             documents_processed,
             len(failed_files),
             skipped_duplicates,

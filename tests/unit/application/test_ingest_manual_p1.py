@@ -137,7 +137,7 @@ def test_adaptive_cooldown_applied_and_telemetry_reports_reason_and_duration(
     summary = _summary(caplog)
     assert vlm.calls == 6
     assert _field(summary, "accounting") == "square"
-    assert _field(summary, "unaccounted") == "0"
+    assert _field(summary, "unaccounted") == "0.0"
     assert _field(summary, "reused") == "0"
     assert _field(summary, "inferred") == "6"
     assert int(_field(summary, "cooldown_events")) >= 1
@@ -218,7 +218,7 @@ def test_missing_asset_does_not_double_count_and_accounting_stays_square(
     assert _field(summary, "eligible_omitted") == "1"
     assert _field(summary, "inferred") == "1"
     assert _field(summary, "accounting") == "square"
-    assert _field(summary, "unaccounted") == "0"
+    assert _field(summary, "unaccounted") == "0.0"
     assert "asset_missing:1" in summary
 
 

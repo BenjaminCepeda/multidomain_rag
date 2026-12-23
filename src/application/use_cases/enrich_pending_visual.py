@@ -17,6 +17,18 @@ import uuid
 from src.application.dtos.ingestion_dtos import DeferredVisualEnrichmentResultDTO
 from src.domain.exceptions.core_errors import PersistenceIntegrityError
 from src.domain.models.document import ManualChunk
+from src.domain.models.telemetry import LLMCallMetrics
+from src.domain.models.visual_contention import (
+    CONTENTION_BUDGET_EXHAUSTED,
+    CONTENTION_DEFERRED_DEGRADATION,
+    CONTENTION_PAUSE_APPLIED,
+    CONTENTION_REASON_BUDGET_EXHAUSTED,
+    CONTENTION_REASON_VLM_ERROR,
+    CONTENTION_VISUAL_SAMPLE,
+    DEGRADATION_REASONS,
+    ContentionEvent,
+    VisualSampleDimensions,
+)
 from src.domain.models.visual_coverage import (
     VISUAL_STATE_CONSOLIDATED,
     VISUAL_STATE_NOT_APPLICABLE,
@@ -29,6 +41,10 @@ from src.domain.ports.ingestion_manifest import (
 )
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
+from src.domain.ports.visual_contention_metrics import (
+    IContentionStateReader,
+    IVisualLatencyRecorder,
+)
 from src.domain.ports.visual_enrichment_ledger import (
     IPendingVisualSelector,
     IVisualStatePromoter,
@@ -80,6 +96,8 @@ class EnrichPendingVisualUseCase:
         manifest_store: IManifestLifecycle | None = None,
         checkpoint_registry: ICheckpointRegistry | None = None,
         integrity_verifier: IManifestIntegrityVerifier | None = None,
+        latency_recorder: IVisualLatencyRecorder | None = None,
+        contention_reader: IContentionStateReader | None = None,
     ) -> None:
         self._selector = selector
         self._promoter = promoter
@@ -92,6 +110,8 @@ class EnrichPendingVisualUseCase:
         self._manifest_store = manifest_store
         self._checkpoint_registry = checkpoint_registry
         self._integrity_verifier = integrity_verifier
+        self._latency_recorder = latency_recorder
+        self._contention_reader = contention_reader
         self._sub_batch_size = max(1, int(settings.ingestion_sub_batch_size))
         self._limit = max(1, int(settings.ingest_deferred_visual_batch_size))
 
@@ -123,7 +143,15 @@ class EnrichPendingVisualUseCase:
         promoted = repaired
         batches_committed = 0
         batches_failed = 0
+        budget_exhausted = 0
         blocked = False
+        budget_blocked = False
+        queue_ms = 0.0
+        role_ms = 0.0
+        transport_ms = 0.0
+        inference_ms = 0.0
+        pause_ms = 0.0
+        persist_ms = 0.0
         head = resume.windows[0] if resume.windows else None
         next_index = head.next_sub_batch_index if head is not None else 0
         attempt = head.attempt if head is not None else 0
@@ -138,6 +166,7 @@ class EnrichPendingVisualUseCase:
             for chunk in batch:
                 plan = plan_visual_enrichment(chunk)
                 chunk_id = str(chunk.chunk_id)
+                context_chars = len(str(chunk.metadata.get("surrounding_text_context", "")))
                 if (
                     not plan.eligible
                     or plan.asset is None
@@ -150,20 +179,68 @@ class EnrichPendingVisualUseCase:
                     continue
                 if self._pacer is not None:
                     cooldown_reason, cooldown_ms = self._pacer.acquire(tenant)
+                    spent_ms, budget_ms = self._pacer.budget_usage(tenant)
                     if cooldown_reason == COOLDOWN_BUDGET_EXHAUSTED:
-                        logger.info("VISUAL_DEFERRED | action=cooldown_exhausted")
-                    elif cooldown_reason is not None and cooldown_ms > 0:
+                        budget_exhausted += 1
+                        budget_blocked = True
+                        self._record_event(
+                            tenant,
+                            ContentionEvent(
+                                kind=CONTENTION_BUDGET_EXHAUSTED,
+                                reason=CONTENTION_REASON_BUDGET_EXHAUSTED,
+                                budget_ms=budget_ms,
+                                spent_ms=spent_ms,
+                                dimensions=VisualSampleDimensions(context_chars=context_chars),
+                            ),
+                        )
+                        logger.info("VISUAL_DEFERRED | action=budget_exhausted | state=deferred")
+                        break
+                    if cooldown_reason is not None and cooldown_ms > 0:
+                        pause_ms += cooldown_ms
+                        self._record_event(
+                            tenant,
+                            ContentionEvent(
+                                kind=CONTENTION_PAUSE_APPLIED,
+                                reason=cooldown_reason,
+                                duration_ms=cooldown_ms,
+                                budget_ms=budget_ms,
+                                spent_ms=spent_ms,
+                                dimensions=VisualSampleDimensions(context_chars=context_chars),
+                            ),
+                        )
                         logger.info(
-                            "VISUAL_DEFERRED | action=cooldown | reason=%s | duration_ms=%.1f",
+                            "VISUAL_DEFERRED | action=pause | reason=%s | duration_ms=%.1f",
                             cooldown_reason,
                             cooldown_ms,
                         )
+                inference_started = time.perf_counter()
                 representation = enrich_visual_representation(
                     llm_engine=self._llm,
                     image_path=plan.asset.path,
                     visual_kind=plan.visual_kind,
                     image_title=str(chunk.metadata.get("image_title", "")),
                     context_window=str(chunk.metadata.get("surrounding_text_context", "")),
+                )
+                call_ms = (time.perf_counter() - inference_started) * 1000.0
+                inference_ms += call_ms
+                call_metrics = self._consume_llm_call_metrics()
+                if call_metrics is not None:
+                    queue_ms += max(0.0, call_metrics.queue_wait_seconds * 1000.0)
+                    role_ms += max(0.0, call_metrics.role_activation_seconds * 1000.0)
+                    transport_ms += max(0.0, call_metrics.transport_seconds * 1000.0)
+                dimensions = self._sample_dimensions(call_metrics, context_chars)
+                self._record_event(
+                    tenant,
+                    ContentionEvent(
+                        kind=CONTENTION_VISUAL_SAMPLE,
+                        latency_ms=call_ms,
+                        baseline_ms=(
+                            self._pacer.moving_average(tenant) or 0.0
+                            if self._pacer is not None
+                            else 0.0
+                        ),
+                        dimensions=dimensions,
+                    ),
                 )
                 is_degraded = bool(representation.get("degraded", False))
                 reason_code = (
@@ -174,12 +251,35 @@ class EnrichPendingVisualUseCase:
                 tripped = self._guard.record_outcome(tenant, is_degraded, reason_code)
                 if is_degraded:
                     degraded += 1
+                    spent_ms, budget_ms = (
+                        self._pacer.budget_usage(tenant) if self._pacer is not None else (0.0, 0.0)
+                    )
+                    baseline_ms = (
+                        self._pacer.moving_average(tenant) or 0.0
+                        if self._pacer is not None
+                        else 0.0
+                    )
+                    self._record_event(
+                        tenant,
+                        ContentionEvent(
+                            kind=CONTENTION_DEFERRED_DEGRADATION,
+                            reason=self._contention_reason(reason_code),
+                            budget_ms=budget_ms,
+                            spent_ms=spent_ms,
+                            latency_ms=call_ms,
+                            baseline_ms=baseline_ms,
+                            dimensions=dimensions,
+                        ),
+                    )
+                    if self._pacer is not None:
+                        self._pacer.record_degraded_outcome(tenant, reason_code, call_ms)
                     logger.info(
                         "VISUAL_DEFERRED | action=degraded | reason=%s | state=pending",
                         reason_code,
                     )
                 else:
                     enriched_chunk = apply_visual_enrichment(chunk, representation)
+                    persist_started = time.perf_counter()
                     try:
                         vectors = self._embedding.embed_chunks([enriched_chunk])
                         self._repository.upsert([enriched_chunk], vectors)
@@ -194,6 +294,9 @@ class EnrichPendingVisualUseCase:
                             effective += 1
                             enriched += 1
                             promoted += 1
+                    persist_ms += (time.perf_counter() - persist_started) * 1000.0
+                    if self._pacer is not None:
+                        self._pacer.record_effective_inference(tenant, call_ms)
                 if tripped:
                     blocked = True
                     break
@@ -235,15 +338,30 @@ class EnrichPendingVisualUseCase:
                 batches_committed += 1
             else:
                 batches_failed += 1
-            if blocked:
+            if blocked or budget_blocked:
                 break
 
-        action = "blocked" if blocked else "partial" if degraded or batches_failed else "completed"
         elapsed_ms = (time.perf_counter() - started) * 1000.0
+        contention_state = (
+            self._contention_reader.snapshot(tenant).state
+            if self._contention_reader is not None
+            else "n/a"
+        )
+        if blocked:
+            action = "blocked"
+        elif budget_blocked:
+            action = "budget_exhausted"
+        elif degraded or batches_failed:
+            action = "partial"
+        else:
+            action = "completed"
+        baseline = self._pacer.baseline_status(tenant) if self._pacer is not None else "n/a"
         logger.info(
             "VISUAL_DEFERRED_SUMMARY | action=%s | selected=%d | enriched=%d | degraded=%d "
             "| promoted=%d | repaired=%d | skipped_committed=%d | batches_committed=%d "
-            "| batches_failed=%d | elapsed_ms=%.1f | baseline=%s",
+            "| batches_failed=%d | queue_ms=%.1f | role_ms=%.1f | transport_ms=%.1f "
+            "| inference_ms=%.1f | pause_ms=%.1f | persist_ms=%.1f | budget_exhausted=%d "
+            "| contention_state=%s | baseline=%s | elapsed_ms=%.1f",
             action,
             len(pending),
             enriched,
@@ -253,8 +371,16 @@ class EnrichPendingVisualUseCase:
             skipped,
             batches_committed,
             batches_failed,
+            queue_ms,
+            role_ms,
+            transport_ms,
+            inference_ms,
+            pause_ms,
+            persist_ms,
+            budget_exhausted,
+            contention_state,
+            baseline,
             elapsed_ms,
-            self._pacer.baseline_status(tenant) if self._pacer is not None else "disabled",
         )
         return DeferredVisualEnrichmentResultDTO(
             selected=len(pending),
@@ -266,7 +392,57 @@ class EnrichPendingVisualUseCase:
             batches_committed=batches_committed,
             batches_failed=batches_failed,
             duration_seconds=time.perf_counter() - started,
+            budget_exhausted=budget_exhausted,
+            pause_ms=pause_ms,
+            transport_ms=transport_ms,
+            inference_ms=inference_ms,
+            persist_ms=persist_ms,
+            contention_state=contention_state,
         )
+
+    def _record_event(self, tenant: str, event: ContentionEvent) -> None:
+        if self._latency_recorder is None:
+            return
+        try:
+            self._latency_recorder.record(tenant, event)
+        except Exception as exc:
+            logger.warning(
+                "VISUAL_CONTENTION | action=record_failed | error_type=%s",
+                type(exc).__name__,
+            )
+
+    @staticmethod
+    def _contention_reason(reason_code: str) -> str:
+        return reason_code if reason_code in DEGRADATION_REASONS else CONTENTION_REASON_VLM_ERROR
+
+    @staticmethod
+    def _sample_dimensions(
+        metrics: LLMCallMetrics | None, context_chars: int
+    ) -> VisualSampleDimensions:
+        if metrics is None:
+            return VisualSampleDimensions(context_chars=context_chars)
+        image_bytes = max(0, metrics.image_bytes)
+        image_pixels = max(0, metrics.image_pixels)
+        if (image_bytes == 0) != (image_pixels == 0):
+            image_bytes = 0
+            image_pixels = 0
+        return VisualSampleDimensions(
+            image_bytes=image_bytes,
+            image_pixels=image_pixels,
+            payload_bytes=max(0, metrics.payload_bytes, image_bytes),
+            context_chars=context_chars,
+            output_tokens=max(0, metrics.output_tokens or 0),
+        )
+
+    def _consume_llm_call_metrics(self) -> LLMCallMetrics | None:
+        consume = getattr(self._llm, "consume_call_metrics", None)
+        if not callable(consume):
+            return None
+        try:
+            metrics: LLMCallMetrics | None = consume()
+        except Exception:
+            return None
+        return metrics
 
     def _deferred_run_id(self, tenant: str) -> str:
         return build_run_id(

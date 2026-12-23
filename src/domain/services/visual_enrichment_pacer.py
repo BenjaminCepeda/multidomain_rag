@@ -107,6 +107,11 @@ class VisualEnrichmentPacer:
                 return BASELINE_READY
             return BASELINE_INSUFFICIENT
 
+    def budget_usage(self, tenant_id: str) -> tuple[float, float]:
+        """Return ``(spent_ms, budget_ms)`` for the current batch of one tenant."""
+        with self._lock:
+            return self._spent.get(tenant_id, 0.0), self._budget_ms
+
     def record_effective_inference(self, tenant_id: str, latency_ms: float) -> CooldownDecision:
         """Record one non-degraded VLM inference and compute the next bounded wait."""
         with self._lock:

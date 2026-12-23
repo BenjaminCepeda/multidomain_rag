@@ -32,3 +32,9 @@ class DeferredVisualEnrichmentResultDTO:
     batches_committed: int = 0
     batches_failed: int = 0
     duration_seconds: float = 0.0
+    budget_exhausted: int = 0
+    pause_ms: float = 0.0
+    transport_ms: float = 0.0
+    inference_ms: float = 0.0
+    persist_ms: float = 0.0
+    contention_state: str = "n/a"

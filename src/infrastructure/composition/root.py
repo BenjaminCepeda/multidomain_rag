@@ -14,6 +14,7 @@ from src.infrastructure.adapters.pymupdf_adapter import PyMuPDFAdapter
 from src.infrastructure.adapters.qdrant_adapter import QdrantAdapter
 from src.infrastructure.adapters.stt_adapter import STTAdapter
 from src.infrastructure.config.settings import Settings
+from src.infrastructure.persistence.contention_diagnostics import FileContentionDiagnostics
 from src.infrastructure.persistence.ingestion_manifest import (
     FileCheckpointRegistry,
     FileManifestStore,
@@ -52,6 +53,11 @@ class CompositionRoot:
         )
         manifest_store = FileManifestStore(self.settings)
         checkpoint_registry = FileCheckpointRegistry(manifest_store)
+        contention = (
+            FileContentionDiagnostics(self.settings)
+            if self.settings.ingest_contention_diagnostics_enabled
+            else None
+        )
 
         ingest_uc = IngestManualUseCase(
             extractor=extractor,
@@ -73,6 +79,8 @@ class CompositionRoot:
             manifest_store=manifest_store,
             checkpoint_registry=checkpoint_registry,
             integrity_verifier=ManifestIntegrityVerifier(),
+            latency_recorder=contention,
+            contention_reader=contention,
         )
         orchestrate_uc = OrchestrateAgentUseCase(
             llm_engine=llm,

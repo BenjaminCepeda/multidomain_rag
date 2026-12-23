@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     # the reentrant visual lane. Opt-in keeps the inline path as the default.
     ingest_deferred_visual_enrichment_enabled: bool = Field(default=False)
     ingest_deferred_visual_batch_size: int = Field(default=8, ge=1, le=64)
+    ingest_contention_diagnostics_enabled: bool = Field(default=True)
 
     # --- Router governance ---
     # Classification of three options never needs a long completion: the

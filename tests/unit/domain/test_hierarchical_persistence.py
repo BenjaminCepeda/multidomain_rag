@@ -335,3 +335,23 @@ def test_corrupt_record_count_is_reported() -> None:
 
     assert not report.is_valid
     assert INTEGRITY_CORRUPT_RECORD in report.reasons
+
+
+def test_retry_of_superseded_sub_batch_verifies_as_square() -> None:
+    manifest = _manifest(
+        _record(sub=0, chunk_ids=("c1",)),
+        _record(sub=1, chunk_ids=("c2",)),
+        _record(
+            sub=2,
+            chunk_ids=("c3",),
+            persisted=0,
+            maturity=VisualMaturityLedger(pending=1),
+            state=COMMIT_FAILED,
+        ),
+        _record(sub=3, chunk_ids=("c3",), retry_of=2),
+    )
+
+    report = verify_manifest(manifest)
+
+    assert report.is_valid
+    assert set(plan_resume(manifest).committed_chunk_ids) == {"c1", "c2", "c3"}

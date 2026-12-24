@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-phase4-c-visual-role-lifecycle]]
 class DomainBaseError(Exception):
     """Clase base estricta para excepciones del dominio con tipado de mensaje."""
 
@@ -41,3 +42,11 @@ class PersistenceIntegrityError(DomainBaseError):
     """Estado durable corrupto o incoherente; aísla la ejecución afectada."""
 
     pass
+
+
+class VisionReadinessError(LLMInferenceError):
+    """Vision activation blocked by passive residency/budget precheck (SAD-18)."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code

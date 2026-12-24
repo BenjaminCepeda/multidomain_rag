@@ -1,6 +1,6 @@
-# SAD-17 · Entrega A.2: resiliencia de enrutamiento y diagnóstico en consulta (QA)
+# SAD-17 · Entregas A.2 y B.2: resiliencia de enrutamiento y diagnóstico en consulta (QA)
 
-Nodo de la orden de estabilización (Entrega A, solo especificación). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase4-a-ingest-integrity]] (SAD-16) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 **Revertida**).
+Nodo de la orden de estabilización (especificación en Entrega A, implementación TDD en Entrega B, rama `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase4-a-ingest-integrity]] (SAD-16) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 **Revertida**).
 
 ## 1. Objetivo y diagnóstico sobre la línea base vigente
 
@@ -61,7 +61,7 @@ Los resultados del turno se clasifican en tres planos ortogonales y **mutuamente
 - Contadores agregados por categoría exenta, causa primaria, fase degradada y tool efectivo; sin registrar la consulta, el *prompt*, respuestas, hashes crudos, rutas del host ni fragmentos del corpus.
 - Todo diagnóstico y toda respuesta respetan el particionamiento por `tenant_id`; una degradación de un tenant nunca contamina la telemetría ni la decisión de otro.
 
-## 7. Anclas previstas (sin modificación de código en esta entrega)
+## 7. Anclas de la especificación (Entrega A)
 
 | Capa | Ancla prevista | Responsabilidad prevista |
 |---|---|---|
@@ -70,7 +70,7 @@ Los resultados del turno se clasifican en tres planos ortogonales y **mutuamente
 | Infraestructura | `src/infrastructure/adapters/local_llm_adapter.py`, `src/infrastructure/config/settings.py` | Causas de transporte del enrutador y gobernanza de presupuestos sin cambios por defecto |
 | Presentación | `src/presentation/web_app.py`, `src/presentation/ui_state_presenter.py` | Mensajes diferenciados para indisponibilidad frente a ausencia de evidencia, sin exponer diagnósticos internos |
 
-## 8. Estrategia de verificación prevista (Entrega B, TDD)
+## 8. Estrategia de verificación (Entrega B, TDD)
 
 - Exenciones: consultas `meta`, `availability` y `capabilities` no invocan embedding ni búsqueda; intención visual explícita conserva prioridad.
 - Diferenciación: `router_timeout`/`router_unavailable` frente a `evidence_absent` producen estados, códigos y mensajes distintos; `retrieval_error` no se confunde con ausencia real.
@@ -83,5 +83,24 @@ Los resultados del turno se clasifican en tres planos ortogonales y **mutuamente
 - El *fail-open* del enrutador se conserva para no bloquear el turno, pero deja de disfrazarse de respuesta documental: la degradación se declara explícitamente.
 - Clasificar la exención de forma determinista puede no cubrir formulaciones ambiguas; ante duda, el flujo cae al camino documental estándar, nunca a una respuesta meta incorrecta.
 - La gobernanza de presupuestos no sustituye la verificación de residencia del rol visual: ampliar timeouts sin esa verificación solo prolongaría los timeouts de ~120 s.
+
+## 10. Cierre de la Entrega B (implementación y verificación)
+
+**Clasificación pura materializada:** `src/domain/services/query_intent.py` (`classify_exempt_intent`) resuelve `meta`, `availability` y `capabilities` con prioridad absoluta de intención visual/imagen subida (INV-B1) y caída conservadora al flujo documental ante formulaciones ambiguas (§9). Las exenciones responden por `responder_directo` sin invocar enrutador, embedding, recuperación ni generación, con `evidence_state=not_applicable` y `exempt_category` en la respuesta.
+
+**Contrato de respuesta y traza:** `OutboundResponseDTO` y `TurnTrace` exponen `evidence_state` (`present|absent|unknown_degraded|not_applicable`), `degradation_code`, `degraded_phase` y `exempt_category`, conservando `is_degraded`, `used_tool`, `error_log`, `visual_coverage` y `pending_visual_chunks`. El mensaje de fallo de enrutador (`router_timeout` et al., `is_degraded=true`, `degraded_phase=router`) es distinto del de `evidence_absent` (`is_degraded=false`), que a su vez no se confunde con `evidence_present` (`is_degraded=false`). `web_app.py` muestra *Evidencia*, *Categoría*, *Visión* y *Codigo* sin exponer diagnósticos internos.
+
+**Presupuestos (§4):** sin cambios. `.env` conserva `llm_router_connect_timeout_seconds=1.5`, `llm_router_read_timeout_seconds=10.0` (rango `[8,10]`), `llm_generation_read_timeout_seconds=120.0`, `llm_vision_read_timeout_seconds=120.0`, `llm_queue_timeout_seconds=120.0`, `llm_timeout_seconds=300`, `ingest_peak_memory_budget_mb=512`; perfil de razonamiento/contexto/muestreo intacto.
+
+| Capa | Ancla real | Responsabilidad |
+|---|---|---|
+| Dominio | `src/domain/services/query_intent.py`, `src/domain/models/telemetry.py` | Clasificación determinista de exenciones y campos cerrados de la traza |
+| Aplicación | `src/application/use_cases/orchestrate_agent.py`, `src/application/dtos/agent_dtos.py` | Derivación exenta sin presupuesto de recuperación y contrato de respuesta diferenciada |
+| Presentación | `src/presentation/web_app.py` | Exposición de estado de evidencia, categoría, visión y código sin secretos |
+| Pruebas | `tests/unit/application/test_orchestrate_agent_sad17.py`, `tests/unit/domain/test_query_intent.py` | Exenciones, distinción enrutador/ausencia/presencia y presupuestos |
+
+**Verificación funcional (validación secuencial sobre `data/smoke_test`, sin inferencia real):** `meta`, `availability` y `capabilities` con `router_calls=0`, `embedding_calls=0`, `evidence_state=not_applicable`; `router_timeout` → `evidence_state=unknown_degraded`, `degraded_phase=router`, mensaje distinto de ausencia; `evidence_absent` (`is_degraded=false`) frente a `evidence_present` (`is_degraded=false`); presupuestos intactos.
+
+Compuertas: `ruff` ✅ · `format` ✅ (160 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (454/454, 87.01%) · `just gate` ✅.
 
 [[.ai-wiki/00-spec-matrix]]

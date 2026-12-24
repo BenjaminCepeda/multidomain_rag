@@ -1,6 +1,6 @@
-# SAD-16 · Entrega A.1: integridad de cierre, cuarentena y retención en ingesta
+# SAD-16 · Entregas A.1 y B.1: integridad de cierre, cuarentena y retención en ingesta
 
-Nodo de la orden de estabilización (Entrega A, solo especificación). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3a-persistence]] (SAD-12), [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase3-p3c-contention]] (SAD-14) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 marcada **Revertida**).
+Nodo de la orden de estabilización (especificación en Entrega A, implementación TDD en Entrega B, rama `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3a-persistence]] (SAD-12), [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase3-p3c-contention]] (SAD-14) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 marcada **Revertida**).
 
 ## 1. Objetivo y diagnóstico sobre la línea base vigente
 
@@ -50,7 +50,7 @@ Se define una **taxonomía cerrada de cierre de ejecución**, derivada exclusiva
 - Contadores agregados por estado de cierre (`committed|partial|quarantined|aborted`), motivo de retención (`retained_uncommitted|retained_quarantine|cleaned_committed|cleanup_failed`), ventanas por estado, unidades reanudadas y resultado de integridad.
 - **Prohibido** registrar rutas del host, hashes crudos, *prompts*, *payloads*, nombres de documentos ni contenido documental; tampoco mezclar contadores entre tenants ni permitir que un tenant planifique limpieza sobre artefactos de otro.
 
-## 7. Anclas previstas (sin modificación de código en esta entrega)
+## 7. Anclas de la especificación (Entrega A)
 
 | Capa | Ancla prevista | Responsabilidad prevista |
 |---|---|---|
@@ -60,7 +60,7 @@ Se define una **taxonomía cerrada de cierre de ejecución**, derivada exclusiva
 | Aplicación | `src/domain/services/visual_enrichment_telemetry.py` | Taxonomía cerrada de cierre/retención en el resumen Zero-Log |
 | Infraestructura | `src/infrastructure/persistence/ingestion_manifest.py` | Persistencia atómica por tenant/generación y lectura del estado durable para la decisión de retención |
 
-## 8. Estrategia de verificación prevista (Entrega B, TDD)
+## 8. Estrategia de verificación (Entrega B, TDD)
 
 - Regresión: `committed` solo con cierre duradero e integridad `ok`; `partial`/`quarantined`/`aborted` nunca publican `completed`.
 - Retención: purga autorizada solo en `committed`; bloqueo explícito con ventanas cuarentenadas, abiertas o parciales; sin borrado de originales ni cruces de tenant.
@@ -71,5 +71,26 @@ Se define una **taxonomía cerrada de cierre de ejecución**, derivada exclusiva
 
 - Bloquear la limpieza mientras exista cualquier ventana no comprometida conserva artefactos para auditoría a costa de ocupación temporal de disco; el presupuesto de almacenamiento local debe monitorizarse, sin purgas automáticas destructivas.
 - La retención no repara un manifiesto corrupto: obliga a cuarentena y a intervención deliberada, en lugar de inferir compromisos.
+
+## 10. Cierre de la Entrega B (implementación y verificación)
+
+**Política pura materializada:** `src/domain/services/ingest_completion.py` decide `completion_state` (`committed|partial|quarantined|aborted`), `retention_state` (`cleaned_committed|retained_uncommitted|retained_quarantine|cleanup_failed`), `windows_open` y `artifacts_retained` a partir del compromiso durable, la verificación de integridad y la cuadratura del manifiesto. `VISUAL_ENRICHMENT_SUMMARY` mantiene `action=completed` solo si `completion_state=committed`; la cuarentena tiene precedencia sobre `aborted` y ambas retienen derivados. La limpieza se autoriza únicamente en `committed` y protege los chunk IDs confirmados del manifiesto (`_protected_chunks`), no solo los de memoria.
+
+**Corrección de integridad:** `verify_manifest` valida `retry_of` contra los índices históricos de la ventana, no únicamente contra los registros activos, preservando la trazabilidad de reentrada por generación (§4).
+
+**Zero-Log (§6):** `INGEST_EXTRACT`, `INGEST_SKIP` y `INGEST_ERROR` dejaron de emitir `source=<nombre de archivo>` y ahora publican `source=opaque`; se añadió una prueba TDD dedicada que verifica ausencia de nombres de documento, rutas y hashes crudos en los eventos de ingesta.
+
+| Capa | Ancla real | Responsabilidad |
+|---|---|---|
+| Dominio | `src/domain/services/ingest_completion.py`, `src/domain/services/hierarchical_persistence.py`, `src/domain/services/visual_enrichment_telemetry.py` | Decisión pura de cierre/retención, verificación histórica de `retry_of` y taxonomía cerrada del resumen |
+| Aplicación | `src/application/use_cases/ingest_manual.py`, `src/application/dtos/ingestion_dtos.py` | Coherencia resumen↔manifiesto, bloqueo de purga en ventanas abiertas/parciales/cuarentenadas y eventos `source=opaque` |
+| Pruebas | `tests/unit/application/test_ingest_manual_sad16.py`, `tests/unit/domain/test_hierarchical_persistence.py`, `tests/unit/domain/test_visual_enrichment_telemetry.py` | Cierre committed vs abortado/cuarentenado, retención, `retry_of` histórico y Zero-Log |
+
+**Verificación funcional (validación secuencial acotada sobre los 2 PDFs de `data/smoke_test`, páginas ≤2, sin inferencia VLM/LLM real ni reingestas masivas):**
+- `committed`: 2 documentos, 12 chunks, `action=completed`, `completion_state=committed`, `retention_state=cleaned_committed`, `durable_terminal_state=completed`, 7 derivados visuales reales.
+- `aborted` (fallo VLM simulado tras la primera inferencia): `action=aborted`, `completion_state=aborted`, `retention_state=retained_uncommitted`, `artifacts_retained=10`, centinela de derivado preservado.
+- Auditoría Zero-Log sobre 71 registros: `forbidden_hits=[]`, `raw_sha256_hits=0`.
+
+Compuertas: `ruff` ✅ · `format` ✅ (160 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (454/454, 87.01%) · `just gate` ✅.
 
 [[.ai-wiki/00-spec-matrix]]

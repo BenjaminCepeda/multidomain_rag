@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-contracts-schemas]] §10.10 · [[spec-multimodal-flows]] §8.9
+# Spec anchor: [[spec-phase4-a-ingest-integrity]]
 """Closed Zero-Log telemetry for visual enrichment reuse vs effective inference.
 
 Tracks tenant-partitioned counters and accumulated latencies so batch savings
@@ -10,6 +11,11 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from threading import Lock
+
+from src.domain.services.ingest_completion import (
+    COMPLETION_COMMITTED,
+    COMPLETION_STATES,
+)
 
 
 def _render_counts(counters: Counter[str]) -> str:
@@ -56,7 +62,9 @@ class VisualEnrichmentMetrics:
     sub_batches_quarantined: int = 0
     checkpoints: int = 0
     artifacts_cleaned: int = 0
+    artifacts_retained: int = 0
     artifact_cleanup_failures: int = 0
+    retention_reasons: Counter[str] = field(default_factory=Counter)
     skipped: Counter[str] = field(default_factory=Counter)
     degrade_reasons: Counter[str] = field(default_factory=Counter)
     cooldown_reasons: Counter[str] = field(default_factory=Counter)
@@ -71,7 +79,18 @@ class VisualEnrichmentMetrics:
         window_size: int = 0,
         run_id: str = "",
         baseline: str = "insufficient",
+        completion_state: str | None = None,
+        retention_state: str = "none",
+        windows_open: int = 0,
     ) -> str:
+        effective_action = (
+            ("completed" if completion_state == COMPLETION_COMMITTED else completion_state)
+            if completion_state in COMPLETION_STATES
+            else ("completed" if action == COMPLETION_COMMITTED else action)
+        )
+        effective_completion = completion_state or (
+            COMPLETION_COMMITTED if effective_action == "completed" else effective_action
+        )
         enriched = self.reused + self.inferred
         mean_inference_ms = (
             self.inference_ms / self.inferred if self.inferred else reference_inference_ms
@@ -85,7 +104,11 @@ class VisualEnrichmentMetrics:
         )
         accounting = "square" if unaccounted == 0 else "mismatch"
         return (
-            f"VISUAL_ENRICHMENT_SUMMARY | action={action} | chunks={self.chunks} | "
+            f"VISUAL_ENRICHMENT_SUMMARY | action={effective_action} | "
+            f"completion_state={effective_completion} | retention_state={retention_state} | "
+            f"artifacts_retained={self.artifacts_retained} | "
+            f"retention_reasons={_render_counts(self.retention_reasons)} | "
+            f"windows_open={windows_open} | chunks={self.chunks} | "
             f"eligible={self.eligible} | reused={self.reused} | inferred={self.inferred} | "
             f"enriched={enriched} | degraded={self.degraded} | omitted={self.omitted} | "
             f"reasons={_render_counts(self.skipped)} | "
@@ -221,6 +244,13 @@ class VisualEnrichmentTelemetry:
         with self._lock:
             self._metrics(tenant_id).artifact_cleanup_failures += 1
 
+    def record_artifacts_retained(self, tenant_id: str, count: int, reason_code: str) -> None:
+        """Account for derived artifacts deliberately retained on uncommitted runs."""
+        with self._lock:
+            m = self._metrics(tenant_id)
+            m.artifacts_retained += max(0, count)
+            m.retention_reasons[reason_code] += 1
+
     def record_cache_miss(self, tenant_id: str) -> None:
         with self._lock:
             self._metrics(tenant_id).cache_misses += 1
@@ -296,6 +326,9 @@ class VisualEnrichmentTelemetry:
         window_size: int = 0,
         run_id: str = "",
         baseline: str = "insufficient",
+        completion_state: str | None = None,
+        retention_state: str = "none",
+        windows_open: int = 0,
     ) -> str:
         with self._lock:
             metrics = self._metrics(tenant_id)
@@ -307,6 +340,9 @@ class VisualEnrichmentTelemetry:
                 window_size=window_size,
                 run_id=run_id,
                 baseline=baseline,
+                completion_state=completion_state,
+                retention_state=retention_state,
+                windows_open=windows_open,
             )
 
     def effective_inference_ms(self, tenant_id: str) -> float | None:

@@ -1,6 +1,6 @@
-# SAD-18 · Entrega A.3: ciclo de vida y exclusión mutua del rol visual
+# SAD-18 · Entregas A.3 y B.3: ciclo de vida y exclusión mutua del rol visual
 
-Nodo de la orden de estabilización (Entrega A, solo especificación). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase3-p3c-contention]] (SAD-14), [[.ai-wiki/spec-phase4-b-qa-routing-resilience]] (SAD-17) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 **Revertida**).
+Nodo de la orden de estabilización (especificación en Entrega A, implementación TDD en Entrega B, rama `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase3-p3c-contention]] (SAD-14), [[.ai-wiki/spec-phase4-b-qa-routing-resilience]] (SAD-17) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 **Revertida**).
 
 ## 1. Objetivo y diagnóstico sobre la línea base vigente
 
@@ -48,7 +48,7 @@ Se define una **taxonomía cerrada de degradación no destructiva**, sin reinten
 - El puerto de estado de rol y el gestor de ciclo de vida permanecen segregados del puerto de inferencia; el caso de uso de consulta y el carril diferido consultan la disponibilidad antes de solicitar adjunción o enriquecimiento, sin acoplarse a la implementación HTTP ni al gestor en proceso.
 - La decisión de degradar, diferir o rechazar pertenece a dominio/aplicación; la infraestructura solo informa residencia, presupuesto y estado de transporte.
 
-## 6. Anclas previstas (sin modificación de código en esta entrega)
+## 6. Anclas de la especificación (Entrega A)
 
 | Capa | Ancla prevista | Responsabilidad prevista |
 |---|---|---|
@@ -57,7 +57,7 @@ Se define una **taxonomía cerrada de degradación no destructiva**, sin reinten
 | Aplicación | `src/application/use_cases/orchestrate_agent.py`, `src/application/use_cases/enrich_pending_visual.py`, `src/application/use_cases/ingest_manual.py` | Aplicación del invariante en QA, carril diferido y preflight de ingesta; degradación no destructiva y sin reintentos ciegos |
 | Presentación | `src/presentation/ui_state_presenter.py`, `src/presentation/web_app.py` | Exposición del estado por rol y de la degradación sin rutas ni secretos |
 
-## 7. Estrategia de verificación prevista (Entrega B, TDD)
+## 7. Estrategia de verificación (Entrega B, TDD)
 
 - Con rol visual no residente: ninguna activación síncrona de visión, `defer` o `controlled_reject` con código cerrado y sin inferencia de prueba.
 - Con presupuesto de memoria insuficiente: `traceable_degradation`, concurrencia 1 y exclusión mutua intactas.
@@ -70,5 +70,25 @@ Se define una **taxonomía cerrada de degradación no destructiva**, sin reinten
 - Añadir una comprobación pasiva antes del turno visual introduce una llamada ligera de estado (`GET /models`, sin inferencia); su coste es despreciable frente a un timeout de ~120 s y evita role switches síncronos infructuosos.
 - Si el estado pasivo informa residencia pero LM Studio descarga el modelo entre la comprobación y la petición, subsiste la senda existente `multimodal_rejected` → texto; se registra la causa sin reintento ciego.
 - La exclusión mutua en 32 GB RAM/WSL sigue siendo un presupuesto operativo del entorno local: la verificación previene activaciones imposibles, pero no reemplaza la gestión de memoria del servidor de modelos.
+
+## 9. Cierre de la Entrega B (implementación y verificación)
+
+**Diagnóstico raíz confirmado:** `generate_response` entraba en `with self._activate(role, model_name)` sin verificar residencia/presupuesto; cuando solo `qwen3-14b` estaba residente, iniciaba un role switch síncrono hacia `qwen2.5-vl-7b-instruct` que agotaba el presupuesto de lectura (~120 s) y terminaba en `LLMInferenceError` en `phase=vision`.
+
+**Política pura y puerto segregado:** `src/domain/services/vision_readiness.py` (`evaluate_vision_readiness`) implementa los códigos cerrados `vision_role_unavailable`, `vision_role_timeout`, `vision_memory_budget_exceeded`, `vision_switch_deferred` y los resultados `proceed|defer|controlled_reject|traceable_degradation`. `src/domain/ports/vision_readiness.py` (`IVisionReadinessProvider`) segrega la consulta pasiva de estado; `DEFAULT_VISION_ROLE_ESTIMATED_MB = 512` se compara contra `ingest_peak_memory_budget_mb`. `VisionReadinessError(LLMInferenceError)` conserva el `code` cerrado en el gate pasivo de `LocalLLMAdapter` (habilitado cuando hay `settings` y `_memory_budget_mb > 0`). El gate es estrictamente pasivo: `GET /models`, sin `POST`, sin inferencia de prueba, sin descarga ni promoción de artefactos; la exclusión mutua y la descarga *best-effort* de `ModelLifecycleManager` permanecen intactas.
+
+**Integración:** `CompositionRoot` inyecta `readiness_provider=llm`; `OrchestrateAgentUseCase` cachea un único sondeo pasivo por turno, evalúa `_readiness_decision` antes de `_vision_blocked`/`analyze_image`, mantiene `attach_images=(used_tool == "analizar_imagen")` y resuelve `defer`/`controlled_reject`/`traceable_degradation` sin mutar manifiesto ni promover chunks en el carril diferido (`lane="deferred"`). `LLMCallMetrics`, `PhaseTimings` y `TurnTrace` incorporan `precheck_seconds`/`fallback_seconds` (y `vision_outcome` en traza/DTO) separando la verificación pasiva de la inferencia. `web_app.py` expone *Visión* y *Codigo* sin rutas ni secretos.
+
+| Capa | Ancla real | Responsabilidad |
+|---|---|---|
+| Dominio | `src/domain/services/vision_readiness.py`, `src/domain/ports/vision_readiness.py`, `src/domain/exceptions/core_errors.py`, `src/domain/models/telemetry.py` | Decisión pura no destructiva, puerto segregado, error tipado y desglose temporal |
+| Infraestructura | `src/infrastructure/adapters/local_llm_adapter.py`, `src/infrastructure/composition/root.py` | Verificación pasiva de residencia/presupuesto antes de `_activate`, inyección del proveedor |
+| Aplicación | `src/application/use_cases/orchestrate_agent.py`, `src/application/use_cases/enrich_pending_visual.py`, `src/application/dtos/agent_dtos.py` | Gate por turno, degradación no destructiva y carril diferido sin reintentos ciegos |
+| Presentación | `src/presentation/web_app.py` | Exposición agregada del resultado visual |
+| Pruebas | `tests/unit/domain/test_vision_readiness.py`, `tests/unit/infrastructure/test_local_llm_adapter_vision_readiness.py`, `tests/unit/application/test_orchestrate_agent_sad18.py`, `tests/unit/application/test_enrich_pending_visual_sad18.py` | Política pura, gate pasivo, regresión `attach_images` y carril diferido |
+
+**Verificación funcional (validación secuencial acotada sobre `data/smoke_test` con derivado visual real, sin inferencia VLM/LLM):** `check_vision_readiness` con `post_calls=0`, `vision_available=false`, `memory_budget_mb=512`, `estimated_vision_role_mb=512`, `precheck_seconds≈0.00007 s`; `defer` (`vision_role_unavailable`, `precheck_ms=0.023`, `readiness_gets=1`, `post_calls=0`); `controlled_reject` (`vision_role_unavailable`, `post_calls=0`); `traceable_degradation` (`vision_memory_budget_exceeded` con presupuesto 128 MB, `post_calls=0`). Sin role switch síncrono ni POST en ninguna senda bloqueada; concurrencia efectiva 1 y presupuestos preservados.
+
+Compuertas: `ruff` ✅ · `format` ✅ (160 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (454/454, 87.01%) · `just gate` ✅.
 
 [[.ai-wiki/00-spec-matrix]]

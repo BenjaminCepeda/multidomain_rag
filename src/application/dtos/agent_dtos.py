@@ -1,7 +1,10 @@
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] · [[spec-phase4-c-visual-role-lifecycle]]
 from dataclasses import dataclass
 from typing import Any
 
 from src.domain.models.telemetry import PhaseTimings
+from src.domain.services.query_intent import EXEMPT_CATEGORIES
+from src.domain.services.vision_readiness import VISION_OUTCOMES
 
 
 @dataclass(frozen=True)
@@ -60,3 +63,22 @@ class OutboundResponseDTO:
     turn_id: str | None = None
     visual_coverage: str = "not_applicable"
     pending_visual_chunks: int = 0
+    evidence_state: str = "unknown_degraded"
+    degradation_code: str | None = None
+    degraded_phase: str = "none"
+    exempt_category: str = "none"
+    vision_outcome: str = "none"
+
+    def __post_init__(self) -> None:
+        if self.evidence_state not in EVIDENCE_STATES:
+            raise ValueError("unknown evidence state")
+        if self.degraded_phase not in DEGRADED_PHASES:
+            raise ValueError("unknown degraded phase")
+        if self.exempt_category not in EXEMPT_CATEGORIES:
+            raise ValueError("unknown exempt category")
+        if self.vision_outcome not in VISION_OUTCOMES and self.vision_outcome != "none":
+            raise ValueError("unknown vision outcome")
+
+
+EVIDENCE_STATES = frozenset({"present", "absent", "unknown_degraded", "not_applicable"})
+DEGRADED_PHASES = frozenset({"router", "embedding", "retrieval", "vision", "none"})

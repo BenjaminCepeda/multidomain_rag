@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-contracts-schemas]]
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] · [[spec-phase4-c-visual-role-lifecycle]]
 """Immutable telemetry value objects shared across the application boundary.
 
 Every field is numeric, boolean or a short enum-like string. No field is
@@ -22,6 +23,8 @@ class PhaseTimings:
     image_prep_seconds: float = 0.0
     vision_analysis_seconds: float = 0.0
     inference_seconds: float = 0.0
+    precheck_seconds: float = 0.0
+    fallback_seconds: float = 0.0
     total_seconds: float = 0.0
 
     @property
@@ -36,6 +39,8 @@ class PhaseTimings:
             + self.image_prep_seconds
             + self.vision_analysis_seconds
             + self.inference_seconds
+            + self.precheck_seconds
+            + self.fallback_seconds
         )
 
     @property
@@ -53,6 +58,8 @@ class PhaseTimings:
             f"ImagePrep: {self.image_prep_seconds:.3f}s | "
             f"Vision: {self.vision_analysis_seconds:.3f}s | "
             f"Inference: {self.inference_seconds:.3f}s | "
+            f"Precheck: {self.precheck_seconds:.3f}s | "
+            f"Fallback: {self.fallback_seconds:.3f}s | "
             f"Total: {self.total_seconds:.3f}s"
         )
 
@@ -84,6 +91,8 @@ class LLMCallMetrics:
     image_pixels: int = 0
     payload_bytes: int = 0
     output_tokens: int | None = None
+    precheck_seconds: float = 0.0
+    fallback_seconds: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -104,6 +113,12 @@ class TurnTrace:
     degraded_phase: str | None = None
     error_code: str | None = None
     status: str = "ok"
+    evidence_state: str = "unknown_degraded"
+    degradation_code: str | None = None
+    exempt_category: str = "none"
+    vision_outcome: str = "none"
+    precheck_seconds: float = 0.0
+    fallback_seconds: float = 0.0
 
     def format_line(self) -> str:
         t = self.timings
@@ -124,5 +139,11 @@ class TurnTrace:
             f"payload_bytes={self.payload_bytes} | context_chars={self.context_chars} | "
             f"truncated={self.truncated_chunks} | degraded={self.degraded} | "
             f"degraded_phase={self.degraded_phase or 'none'} | "
-            f"error_code={self.error_code or 'none'} | status={self.status}"
+            f"error_code={self.error_code or 'none'} | status={self.status} | "
+            f"evidence_state={self.evidence_state} | "
+            f"degradation_code={self.degradation_code or 'none'} | "
+            f"exempt_category={self.exempt_category} | "
+            f"vision_outcome={self.vision_outcome} | "
+            f"precheck_ms={self.precheck_seconds * 1000.0:.1f} | "
+            f"fallback_ms={self.fallback_seconds * 1000.0:.1f}"
         )

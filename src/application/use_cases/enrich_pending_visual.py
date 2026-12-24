@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-multimodal-flows]] · [[spec-phase3-p3b-decoupled-visual]]
+# Spec anchor: [[spec-phase4-c-visual-role-lifecycle]]
 """Reentrant deferred visual enrichment lane (P3.B).
 
 Runs outside the base ingestion path, selects pending visual units per tenant,
@@ -41,6 +42,7 @@ from src.domain.ports.ingestion_manifest import (
 )
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
+from src.domain.ports.vision_readiness import IVisionReadinessProvider
 from src.domain.ports.visual_contention_metrics import (
     IContentionStateReader,
     IVisualLatencyRecorder,
@@ -64,6 +66,7 @@ from src.domain.services.hierarchical_persistence import (
     plan_resume,
     verify_manifest,
 )
+from src.domain.services.vision_readiness import evaluate_vision_readiness
 from src.domain.services.visual_enrichment import (
     apply_visual_enrichment,
     enrich_visual_representation,
@@ -98,6 +101,7 @@ class EnrichPendingVisualUseCase:
         integrity_verifier: IManifestIntegrityVerifier | None = None,
         latency_recorder: IVisualLatencyRecorder | None = None,
         contention_reader: IContentionStateReader | None = None,
+        readiness_provider: IVisionReadinessProvider | None = None,
     ) -> None:
         self._selector = selector
         self._promoter = promoter
@@ -112,6 +116,7 @@ class EnrichPendingVisualUseCase:
         self._integrity_verifier = integrity_verifier
         self._latency_recorder = latency_recorder
         self._contention_reader = contention_reader
+        self._readiness_provider = readiness_provider
         self._sub_batch_size = max(1, int(settings.ingestion_sub_batch_size))
         self._limit = max(1, int(settings.ingest_deferred_visual_batch_size))
 
@@ -122,6 +127,33 @@ class EnrichPendingVisualUseCase:
         if not pending:
             logger.info("VISUAL_DEFERRED_SUMMARY | action=empty | selected=0")
             return DeferredVisualEnrichmentResultDTO(duration_seconds=time.perf_counter() - started)
+        if self._readiness_provider is not None:
+            decision = evaluate_vision_readiness(
+                self._readiness_provider.check_vision_readiness(),
+                has_textual_basis=False,
+                lane="deferred",
+            )
+            if not decision.ready:
+                logger.info(
+                    "VISION_PRECHECK | action=%s | code=%s | precheck_ms=%.1f",
+                    decision.outcome,
+                    decision.code,
+                    decision.precheck_seconds * 1000.0,
+                )
+                logger.info(
+                    "VISUAL_DEFERRED_SUMMARY | action=deferred | code=%s | outcome=%s "
+                    "| selected=%d | precheck_ms=%.1f",
+                    decision.code,
+                    decision.outcome,
+                    len(pending),
+                    decision.precheck_seconds * 1000.0,
+                )
+                return DeferredVisualEnrichmentResultDTO(
+                    selected=len(pending),
+                    duration_seconds=time.perf_counter() - started,
+                    degradation_code=decision.code,
+                    vision_outcome=decision.outcome,
+                )
 
         manifest, resume = self._load_manifest(tenant)
         committed = resume.committed_chunk_ids

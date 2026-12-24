@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-contracts-schemas]] · [[spec-phase3-p3a-persistence]]
+# Spec anchor: [[spec-phase4-a-ingest-integrity]]
 """Pure hierarchical persistence invariants for reentrant ingestion.
 
 The model is a hierarchy of run header, window records and sub-batch units.
@@ -642,9 +643,16 @@ def verify_manifest(manifest: IngestionRunManifest) -> IntegrityReport:
             reasons.add(INTEGRITY_DIGEST_MISMATCH)
 
     windows = manifest.windows()
+    # retry_of references a superseded record that stays in the historical
+    # manifest even when excluded from the active window records.
+    history_indices: dict[int, set[int]] = {}
+    for record in manifest.latest_records():
+        history_indices.setdefault(record.identity.window_index, set()).add(
+            record.identity.sub_batch_index
+        )
     trusted = 0
     for window in windows:
-        indices = {record.identity.sub_batch_index for record in window.records}
+        indices = history_indices.get(window.window_index, set())
         for record in window.records:
             if record.retry_of is not None and record.retry_of not in indices:
                 reasons.add(INTEGRITY_IDENTITY_MISMATCH)

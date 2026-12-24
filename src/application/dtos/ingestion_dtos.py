@@ -1,3 +1,4 @@
+# Spec anchor: [[spec-phase4-c-visual-role-lifecycle]]
 # src/application/dtos/ingestion_dtos.py
 from dataclasses import dataclass
 from pathlib import Path
@@ -38,3 +39,5 @@ class DeferredVisualEnrichmentResultDTO:
     inference_ms: float = 0.0
     persist_ms: float = 0.0
     contention_state: str = "n/a"
+    degradation_code: str | None = None
+    vision_outcome: str = "none"

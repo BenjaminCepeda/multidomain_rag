@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-multimodal-flows]] · [[spec-local-environment]]
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] · [[spec-phase4-c-visual-role-lifecycle]]
 import logging
 import os
 import queue
@@ -96,6 +97,11 @@ class UserInterfaceApplication:
                 )
             if outbound_dto.visual_evidence:
                 status_text += f" | Imagenes: {len(outbound_dto.visual_evidence)}"
+            status_text += f" | Evidencia: {outbound_dto.evidence_state}"
+            if outbound_dto.exempt_category != "none":
+                status_text += f" | Categoria: {outbound_dto.exempt_category}"
+            if outbound_dto.vision_outcome != "none":
+                status_text += f" | Vision: {outbound_dto.vision_outcome}"
             if outbound_dto.is_degraded and outbound_dto.error_log:
                 status_text += f" | Codigo: {outbound_dto.error_log}"
         except DomainBaseError as e:

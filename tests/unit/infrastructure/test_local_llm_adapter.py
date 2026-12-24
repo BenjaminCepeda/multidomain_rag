@@ -61,7 +61,26 @@ def _capture_payload(monkeypatch: pytest.MonkeyPatch, adapter: LocalLLMAdapter) 
         captured["payload"] = json.loads(json.dumps(kwargs["json"]))
         return _FakeResponse()
 
-    monkeypatch.setattr(adapter, "_session", type("S", (), {"post": staticmethod(fake_post)})())
+    def fake_get(url: str, timeout: float) -> Any:
+        return type(
+            "R",
+            (),
+            {
+                "status_code": 200,
+                "json": lambda self: {
+                    "data": [
+                        {"id": adapter._model_chat},
+                        {"id": adapter._model_vision},
+                    ]
+                },
+            },
+        )()
+
+    monkeypatch.setattr(
+        adapter,
+        "_session",
+        type("S", (), {"post": staticmethod(fake_post), "get": staticmethod(fake_get)})(),
+    )
     return captured
 
 

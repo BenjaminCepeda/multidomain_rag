@@ -108,13 +108,13 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Ítem | Estado |
 |---|---|
 | Compuertas `ruff`, `ruff format`, `mypy --strict` | ✅ En verde |
-| Pruebas | ✅ 277/277 casos pasan (unitarias + integración/E2E D-10) |
-| Cobertura | ✅ **84.56%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
+| Pruebas | ✅ 454/454 casos pasan (unitarias + integración/E2E D-10 + SAD-16/17/18) |
+| Cobertura | ✅ **87.01%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
 | Pruebas de integración | ✅ E2E D-10 con dobles deterministas (sin Qdrant/LM Studio reales) |
 | CI | ❌ No hay workflows `.github/`; las compuertas se ejecutan localmente |
 | Políticas de ingesta / checkpointing | ❌ Declaradas en la SAD objetivo y en `Settings`, pero no implementadas |
 | TTS / audio al orquestador | ❌ No implementado |
-| Wiki / grafo `maas` | ✅ 11 nodos sincronizados; 0 enlaces colgantes y 0 nodos aislados (los ciclos son consecuencia de los wikilinks bidireccionales) |
+| Wiki / grafo `maas` | ✅ 18 nodos sincronizados; 0 enlaces colgantes y 0 nodos aislados (los ciclos son consecuencia de los wikilinks bidireccionales) |
 | Enriquecimiento VLM en ingesta | ⚙️ Opt-in con `INGEST_VLM_ENRICHMENT_ENABLED=true` (default `False`); usa modelo de visión configurado y exclusión mutua 32 GB. Cambiar el flag, el modelo o la versión de política (`1.1.0`) exige reingestar las fuentes |
 | Estado de servicio / preflight VLM | ✅ UI muestra disponibilidad independiente de roles texto/visión (consulta pasiva). Con VLM habilitado, la ingesta se bloquea fail-fast si falta un rol o falla la verificación previa |
 | Caché determinista de enriquecimiento visual | ✅ Reutilización por tenant + hash de activo derivado + versión de política/transformación; solo representaciones no degradadas; fallos de caché degradan a miss sin interrumpir la ingesta |
@@ -122,7 +122,9 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Contención adaptativa P1 (Fase 2) | ✅ `INGEST_ADAPTIVE_COOLDOWN_*` (enabled, window, ratio, min_increase_ms, base_ms, max_ms, budget_ms): espera acotada calculada del incremento sobre el promedio móvil de inferencias efectivas por tenant antes de encadenar fallos; no sustituye el aborto global por indisponibilidad sostenida; cuadratura `accounting=square|mismatch` y ventanas acotadas/reanudables alineadas con `INGESTION_BATCH_SIZE_EXTENDED` |
 | Resiliencia, identidad y ventanas P2 (Fase 2) | ✅ Recalibración a 33–45 s (`INGEST_ADAPTIVE_COOLDOWN_RATIO=1.10`, `MIN_INCREASE_MS=3000`, `BASE_MS=8000`, `MAX_MS=20000`, `BUDGET_MS=60000`) con `baseline=insufficient|ready` y `abrupt_engine_drop`; admisión por identidad canónica con envío único y colapso de duplicados antes de inferir; `INGEST_VLM_FORCE_REINGEST` (anulación auditada), `INGEST_DIAGNOSTICS_ENABLED` (opt-in, sin rutas ni secretos) e `INGEST_ARTIFACT_CLEANUP_ENABLED` (higiene de derivados huérfanos); checkpoints atómicos por ventana con cuarentena de degradados |
 
-La decisión registrada para esta rama fue **documentar la brecha de cobertura sin tocar código, pruebas ni umbrales**.
+| Estabilización Entrega B (SAD-16/17/18) | ✅ Cierre de ingesta ligado a compromiso durable (`committed|partial|quarantined|aborted`) con purga solo en `committed` y eventos `source=opaque`; consultas `meta`/`availability`/`capabilities` exentas de recuperación con `evidence_state` y causas de enrutador diferenciadas de `evidence_absent`; verificación pasiva de residencia/presupuesto visual (`GET /models`, sin `POST` ni role switch síncrono) con degradación no destructiva `defer`/`controlled_reject`/`traceable_degradation`. Presupuestos y concurrencia efectiva 1 intactos |
+
+La decisión registrada en la línea base inicial fue **documentar la brecha de cobertura sin tocar código, pruebas ni umbrales** (D-01 cerrada posteriormente).
 
 ---
 

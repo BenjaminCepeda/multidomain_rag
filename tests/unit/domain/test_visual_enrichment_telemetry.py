@@ -206,3 +206,43 @@ def test_transport_breakdown_is_tenant_partitioned() -> None:
     assert "queue_ms=0.0" in telemetry.render_summary(
         "tenant-b", action="completed", elapsed_ms=0.0
     )
+
+
+def test_summary_exposes_committed_completion_and_retention() -> None:
+    telemetry = VisualEnrichmentTelemetry()
+
+    summary = telemetry.render_summary(
+        "t1",
+        action="completed",
+        elapsed_ms=10.0,
+        completion_state="committed",
+        retention_state="cleaned_committed",
+        windows_open=0,
+    )
+
+    assert "action=completed" in summary
+    assert "completion_state=committed" in summary
+    assert "retention_state=cleaned_committed" in summary
+    assert "artifacts_retained=0" in summary
+    assert "windows_open=0" in summary
+
+
+def test_summary_never_publishes_completed_action_for_uncommitted_states() -> None:
+    telemetry = VisualEnrichmentTelemetry()
+    telemetry.record_artifacts_retained("t1", 3, "retained_quarantine")
+
+    summary = telemetry.render_summary(
+        "t1",
+        action="completed",
+        elapsed_ms=10.0,
+        completion_state="quarantined",
+        retention_state="retained_quarantine",
+        windows_open=1,
+    )
+
+    assert "action=completed" not in summary
+    assert "action=quarantined" in summary
+    assert "completion_state=quarantined" in summary
+    assert "retention_state=retained_quarantine" in summary
+    assert "artifacts_retained=3" in summary
+    assert "windows_open=1" in summary

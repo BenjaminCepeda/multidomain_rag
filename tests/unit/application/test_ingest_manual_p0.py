@@ -22,14 +22,45 @@ from src.domain.models.service_status import (
 )
 from src.domain.ports.document_extractor import IDocumentExtractor
 from src.domain.ports.embedding_service import IEmbeddingService
+from src.domain.ports.ingestion_manifest import IManifestLifecycle
 from src.domain.ports.vector_repository import IVectorRepository
 from src.domain.ports.visual_enrichment_cache import (
     IVisualEnrichmentCache,
     VisualEnrichmentCacheKey,
 )
 from src.domain.services.file_fingerprint import compute_file_sha256
+from src.domain.services.hierarchical_persistence import (
+    IngestionRunManifest,
+    ManifestHeader,
+    SubBatchRecord,
+)
 from src.domain.services.visual_enrichment_guard import VisualEnrichmentGuard
 from src.infrastructure.config.settings import Settings
+
+
+class InMemoryManifest(IManifestLifecycle):
+    def __init__(self, *, fail_close: bool = False) -> None:
+        self.manifest: IngestionRunManifest | None = None
+        self.closed_with: str | None = None
+        self.fail_close = fail_close
+
+    def load(self, tenant_id: str, run_id: str) -> IngestionRunManifest | None:
+        return self.manifest
+
+    def save_header(self, header: ManifestHeader) -> None:
+        if self.manifest is None:
+            self.manifest = IngestionRunManifest(header=header)
+
+    def append_record(self, record: SubBatchRecord) -> None:
+        assert self.manifest is not None
+        self.manifest = self.manifest.with_record(record)
+
+    def close_run(self, tenant_id: str, run_id: str, state: str) -> None:
+        if self.fail_close:
+            raise OSError("durable close unavailable")
+        assert self.manifest is not None
+        self.closed_with = state
+        self.manifest = self.manifest.with_terminal(state)
 
 
 class PerFileExtractor(IDocumentExtractor):
@@ -239,6 +270,7 @@ def test_summary_reports_reused_vs_inferred_and_savings_zero_leak(
         settings=_settings(tmp_path),
         llm_engine=vlm,
         visual_enrichment_cache=cache,
+        manifest_store=InMemoryManifest(),
     )
     source = tmp_path / "a.pdf"
     source.write_bytes(b"a")
@@ -252,6 +284,7 @@ def test_summary_reports_reused_vs_inferred_and_savings_zero_leak(
     assert len(summaries) == 1
     summary = summaries[0]
     assert "action=completed" in summary
+    assert "completion_state=committed" in summary
     assert "reused=1" in summary
     assert "inferred=1" in summary
     assert "enriched=2" in summary

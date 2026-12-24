@@ -188,7 +188,9 @@ def test_checkpoint_continuity_on_late_abort_without_degraded_persistence(
     with caplog.at_level(logging.INFO), pytest.raises(LLMInferenceError):
         uc.execute(IngestionRequestDTO(file_paths=tuple(files)))
     summary = _summaries(caplog)[-1]
-    assert _field(summary, "action") == "aborted"
+    assert _field(summary, "action") == "quarantined"
+    assert _field(summary, "completion_state") == "quarantined"
+    assert _field(summary, "retention_state") == "retained_quarantine"
     assert _field(summary, "checkpoints") == "2"
     assert _field(summary, "windows_committed") == "2"
     assert _field(summary, "accounting") == "square"
@@ -200,7 +202,7 @@ def test_checkpoint_continuity_on_late_abort_without_degraded_persistence(
     assert len(checkpoints) == 2
 
 
-def test_artifact_cleanup_removes_orphan_derivatives_on_abort(
+def test_artifact_retention_preserves_orphan_derivatives_on_abort(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     images_dir = tmp_path / "data" / "extracted_images"
@@ -229,9 +231,14 @@ def test_artifact_cleanup_removes_orphan_derivatives_on_abort(
     )
     with caplog.at_level(logging.INFO), pytest.raises(LLMInferenceError):
         uc.execute(IngestionRequestDTO(file_paths=(source,)))
-    assert not derived.exists()
-    assert _field(_summaries(caplog)[-1], "artifacts_cleaned") == "1"
-    assert _field(_summaries(caplog)[-1], "accounting") == "square"
+    assert derived.exists()
+    summary = _summaries(caplog)[-1]
+    assert _field(summary, "action") == "aborted"
+    assert _field(summary, "completion_state") == "aborted"
+    assert _field(summary, "retention_state") == "retained_uncommitted"
+    assert _field(summary, "artifacts_cleaned") == "0"
+    assert int(_field(summary, "artifacts_retained")) >= 1
+    assert _field(summary, "accounting") == "square"
 
 
 def test_explicit_policy_override_bypasses_reuse_without_persisting_degraded(
@@ -274,7 +281,7 @@ def test_explicit_policy_override_bypasses_reuse_without_persisting_degraded(
     assert _field(summary, "windows_quarantined") == "0"
 
 
-def test_cleanup_preserves_artifacts_of_confirmed_windows_and_baseline_is_ready(
+def test_retention_preserves_confirmed_and_pending_artifacts_on_abort(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     images_dir = tmp_path / "data" / "extracted_images"
@@ -314,10 +321,13 @@ def test_cleanup_preserves_artifacts_of_confirmed_windows_and_baseline_is_ready(
     )
     with caplog.at_level(logging.INFO), pytest.raises(LLMInferenceError):
         uc.execute(IngestionRequestDTO(file_paths=tuple(files)))
-    assert all(p.exists() for p in confirmed)
-    assert not any(p.exists() for p in pending)
+    assert all(p.exists() for p in confirmed + pending)
     summary = _summaries(caplog)[-1]
+    assert _field(summary, "action") == "aborted"
+    assert _field(summary, "completion_state") == "aborted"
+    assert _field(summary, "retention_state") == "retained_uncommitted"
     assert _field(summary, "checkpoints") == "1"
-    assert _field(summary, "artifacts_cleaned") == "3"
+    assert _field(summary, "artifacts_cleaned") == "0"
+    assert int(_field(summary, "artifacts_retained")) >= 3
     assert _field(summary, "baseline") == "ready"
     assert _field(summary, "accounting") == "square"

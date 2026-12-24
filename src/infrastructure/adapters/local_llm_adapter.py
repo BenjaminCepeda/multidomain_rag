@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] · [[spec-phase4-c-visual-role-lifecycle]]
 # Contract: [[spec-contracts-schemas]] §10.7
 # src/infrastructure/adapters/local_llm_adapter.py
 import base64
@@ -23,6 +24,7 @@ from src.domain.exceptions.core_errors import (
     DataIncompleteError,
     LLMInferenceError,
     UnsupportedVisionModelError,
+    VisionReadinessError,
 )
 from src.domain.models.agent import OrchestratorDecision
 from src.domain.models.service_status import (
@@ -34,6 +36,12 @@ from src.domain.models.service_status import (
 from src.domain.models.telemetry import LLMCallMetrics
 from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.llm_engine import ILLMEngine
+from src.domain.ports.vision_readiness import IVisionReadinessProvider
+from src.domain.services.vision_readiness import (
+    DEFAULT_VISION_ROLE_ESTIMATED_MB,
+    VisionReadiness,
+    evaluate_vision_readiness,
+)
 from src.infrastructure.adapters.model_lifecycle import ModelLifecycleManager
 from src.infrastructure.config.settings import Settings
 
@@ -43,6 +51,8 @@ MAX_IMAGES_PER_REQUEST = 3
 MULTIMODAL_REJECTED_STATUSES = frozenset({400, 422})
 TEXT_ONLY_RETRY_STATUSES = frozenset({400, 422})
 TEXT_ONLY_RETRY_DELAY_SECONDS = 0.75
+# Conservative, content-independent footprint used by the passive memory
+# gate (SAD-18 INV-C2). It matches the default ingest memory budget.
 ROUTER_ALLOWED_TOOLS = frozenset({"buscar_manual", "analizar_imagen", "responder_directo"})
 
 _ROUTER_RESPONSE_FORMAT: dict[str, object] = {
@@ -314,7 +324,7 @@ class _ImageBudget:
         )
 
 
-class LocalLLMAdapter(ILLMEngine):
+class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
     def __init__(
         self,
         settings: Settings | None = None,
@@ -364,6 +374,7 @@ class LocalLLMAdapter(ILLMEngine):
                 if allowed_images_dir is not None
                 else settings.extracted_images_dir
             )
+            self._memory_budget_mb: int = int(settings.ingest_peak_memory_budget_mb)
         else:
             self._router_timeout = (1.5, 10.0)
             self._generation_connect_timeout = 3.0
@@ -378,6 +389,7 @@ class LocalLLMAdapter(ILLMEngine):
             self._max_bytes_per_image = 1_500_000
             self._max_total_payload_bytes = 4_000_000
             self._images_root = Path(allowed_images_dir) if allowed_images_dir is not None else None
+            self._memory_budget_mb = 0
 
         self._endpoint = (endpoint or "http://127.0.0.1:1234/v1").rstrip("/")
         self._model_chat = model_chat or "qwen3-14b"
@@ -530,6 +542,23 @@ class LocalLLMAdapter(ILLMEngine):
         if configured and configured in model_ids:
             return RoleAvailability(role, True, RoleAvailabilityReason.OK)
         return RoleAvailability(role, False, RoleAvailabilityReason.UNAVAILABLE)
+
+    def check_vision_readiness(self) -> VisionReadiness:
+        """Passive residency + memory budget state (SAD-18 INV-C1/INV-C2)."""
+        started = time.perf_counter()
+        status = self.check_role_availability()
+        elapsed = time.perf_counter() - started
+        lifecycle = getattr(self, "_lifecycle", None)
+        active_role = lifecycle.active_role if lifecycle is not None else None
+        return VisionReadiness(
+            status=status,
+            memory_budget_mb=self._memory_budget_mb,
+            estimated_vision_role_mb=DEFAULT_VISION_ROLE_ESTIMATED_MB,
+            precheck_seconds=elapsed,
+            role_switch_required=bool(
+                status.vision.available and active_role not in (None, "vision")
+            ),
+        )
 
     def _activate(self, role: str, model_name: str) -> AbstractContextManager[None]:
         lifecycle = getattr(self, "_lifecycle", None)
@@ -856,6 +885,8 @@ class LocalLLMAdapter(ILLMEngine):
         budget = _ImageBudget()
         attached = 0
         acquired = False
+        precheck_seconds = 0.0
+        fallback_seconds = 0.0
 
         try:
             if not context:
@@ -928,9 +959,76 @@ class LocalLLMAdapter(ILLMEngine):
 
             role = "vision" if attached else "chat"
             model_name = self._model_vision if attached else self._model_chat
+            if attached and self._memory_budget_mb > 0:
+                readiness = self.check_vision_readiness()
+                decision = evaluate_vision_readiness(
+                    readiness, has_textual_basis=True, lane="query"
+                )
+                precheck_seconds = decision.precheck_seconds
+                if not decision.ready:
+                    logger.info(
+                        "VISION_PRECHECK | action=%s | code=%s | precheck_ms=%.1f",
+                        decision.outcome,
+                        decision.code,
+                        precheck_seconds * 1000.0,
+                    )
+                    status = decision.code
+                    fallback_started = time.perf_counter()
+                    budget = _ImageBudget(
+                        prepared=(),
+                        skipped=budget.skipped + attached,
+                        encoded_bytes=0,
+                        pixels=0,
+                        prep_seconds=budget.prep_seconds,
+                    )
+                    attached = 0
+                    prompt_context_str = "\n\n".join(self._strip_image_path_headers(context))
+                    text_block = _build_user_text(
+                        prompt_context_str, user_input, include_images=False
+                    )
+                    payload = self._build_chat_payload(
+                        text_block, self._model_chat, include_images=False, no_think=True
+                    )
+                    payload_bytes = len(json.dumps(payload).encode("utf-8"))
+                    try:
+                        with self._activate("chat", self._model_chat):
+                            response = self._post_text_completion(
+                                url, payload, self._generation_timeout
+                            )
+                        output_tokens = self._output_tokens(response)
+                        result = self._parse_content(response)
+                        logger.info(
+                            "LLM_TRACE RESPONSE_OK | latency_s=%.3f | fragments=%d "
+                            "| context_chars=%d | images_attached=0 | payload_bytes=%d",
+                            time.perf_counter() - started,
+                            len(context),
+                            len(prompt_context_str),
+                            payload_bytes,
+                        )
+                        return result
+                    except requests.exceptions.HTTPError as exc:
+                        status = "http_error"
+                        raise LLMInferenceError(
+                            "Error de comunicacion con el LLM local.", exc
+                        ) from exc
+                    except requests.exceptions.Timeout as exc:
+                        status = "timeout"
+                        raise LLMInferenceError(
+                            "Timeout en inferencia del LLM local.", exc
+                        ) from exc
+                    except requests.exceptions.ConnectionError as exc:
+                        status = "unavailable"
+                        raise LLMInferenceError("No se pudo conectar al LLM local.", exc) from exc
+                    except requests.exceptions.RequestException as exc:
+                        status = "transport_error"
+                        raise LLMInferenceError(
+                            "Error de comunicacion con el LLM local.", exc
+                        ) from exc
+                    finally:
+                        fallback_seconds = time.perf_counter() - fallback_started
             try:
                 with self._activate(role, model_name):
-                    if attached:
+                    if role == "vision":
                         response = self._post_completion(url, payload, self._generation_timeout)
                     else:
                         response = self._post_text_completion(
@@ -1019,6 +1117,8 @@ class LocalLLMAdapter(ILLMEngine):
                     image_pixels=budget.pixels,
                     payload_bytes=payload_bytes,
                     output_tokens=output_tokens,
+                    precheck_seconds=precheck_seconds,
+                    fallback_seconds=fallback_seconds,
                 )
             )
 
@@ -1070,6 +1170,7 @@ class LocalLLMAdapter(ILLMEngine):
         image_bytes = 0
         image_pixels = 0
         acquired = False
+        precheck_seconds = 0.0
 
         try:
             safe_path = self._safe_image_path(image_path, allowed_root=None)
@@ -1119,6 +1220,25 @@ class LocalLLMAdapter(ILLMEngine):
             }
             payload_bytes = len(json.dumps(payload).encode("utf-8"))
             url = f"{self._endpoint}/chat/completions"
+            if self._memory_budget_mb > 0:
+                readiness = self.check_vision_readiness()
+                decision = evaluate_vision_readiness(
+                    readiness, has_textual_basis=False, lane="query"
+                )
+                precheck_seconds = decision.precheck_seconds
+                if not decision.ready:
+                    status = decision.code
+                    logger.info(
+                        "VISION_PRECHECK | action=%s | code=%s | precheck_ms=%.1f",
+                        decision.outcome,
+                        decision.code,
+                        precheck_seconds * 1000.0,
+                    )
+                    raise VisionReadinessError(
+                        decision.code,
+                        "Activacion de vision bloqueada por estado previo (codigo: "
+                        f"{decision.code}).",
+                    )
             activation_started = time.perf_counter()
             try:
                 with self._activate("vision", self._model_vision):
@@ -1183,6 +1303,7 @@ class LocalLLMAdapter(ILLMEngine):
                     image_pixels=image_pixels,
                     payload_bytes=payload_bytes,
                     output_tokens=output_tokens,
+                    precheck_seconds=precheck_seconds,
                 )
             )
 

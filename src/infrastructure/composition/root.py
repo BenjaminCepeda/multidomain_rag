@@ -81,6 +81,7 @@ class CompositionRoot:
             integrity_verifier=ManifestIntegrityVerifier(),
             latency_recorder=contention,
             contention_reader=contention,
+            readiness_provider=llm,
         )
         orchestrate_uc = OrchestrateAgentUseCase(
             llm_engine=llm,
@@ -88,6 +89,7 @@ class CompositionRoot:
             embedding=embedding,
             settings=self.settings,
             coverage_reader=MetadataVisualCoverageReader(),
+            readiness_provider=llm,
         )
         manage_sources_uc = ManageSourcesUseCase(repository=vector_repo, settings=self.settings)
 

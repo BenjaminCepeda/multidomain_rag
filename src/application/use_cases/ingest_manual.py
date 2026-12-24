@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6/§8.9/§8.10/§8.11 · [[spec-technical-debt]]
+# Spec anchor: [[spec-phase4-a-ingest-integrity]] · [[spec-phase4-c-visual-role-lifecycle]]
 # Contract: [[spec-contracts-schemas]] §10.7/§10.10/§10.11/§10.12
 # src/application/use_cases/ingest_manual.py
 import logging
@@ -8,7 +9,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 
 from src.application.dtos.ingestion_dtos import IngestionRequestDTO, IngestionResultDTO
@@ -40,6 +41,7 @@ from src.domain.services.hierarchical_persistence import (
     COMMIT_COMMITTED,
     COMMIT_FAILED,
     COMMIT_QUARANTINED,
+    INTEGRITY_OK,
     MATURITY_DEFERRED,
     MATURITY_DEGRADED,
     MATURITY_ENRICHED,
@@ -61,6 +63,14 @@ from src.domain.services.hierarchical_persistence import (
     compute_source_digest,
     plan_resume,
     verify_manifest,
+)
+from src.domain.services.ingest_completion import (
+    RETENTION_CLEANED,
+    RETENTION_CLEANUP_FAILED,
+    CompletionEvidence,
+    decide_completion,
+    decide_retention,
+    evidence_from_manifest,
 )
 from src.domain.services.visual_coverage import with_visual_state
 from src.domain.services.visual_enrichment import (
@@ -222,10 +232,15 @@ class IngestManualUseCase:
         telemetry: VisualEnrichmentTelemetry,
         *,
         protected: list[ManualChunk] | None = None,
-    ) -> None:
-        """Remove only orphan derived artifacts under extracted_images_dir (zero-leak)."""
+    ) -> bool:
+        """Remove only orphan derived artifacts under extracted_images_dir (zero-leak).
+
+        Returns ``False`` when any deletion failed so the caller can downgrade
+        the retention outcome without invalidating the durable commit.
+        """
         if not bool(getattr(self._settings, "ingest_artifact_cleanup_enabled", True)):
-            return
+            return True
+        failed = False
         for path in plan_artifact_cleanup(
             chunks, self._settings.extracted_images_dir, exclude=protected or ()
         ):
@@ -233,7 +248,84 @@ class IngestManualUseCase:
                 os.unlink(path)
                 telemetry.record_artifacts_cleaned(tenant_id, 1)
             except OSError:
+                failed = True
                 telemetry.record_artifact_cleanup_failure(tenant_id)
+        return not failed
+
+    def _retain_artifacts(
+        self,
+        tenant_id: str,
+        chunks: list[ManualChunk],
+        telemetry: VisualEnrichmentTelemetry,
+        *,
+        protected: list[ManualChunk] | None = None,
+        reason_code: str,
+    ) -> None:
+        """Account for retained derived artifacts without exposing paths (SAD-16)."""
+        planned = plan_artifact_cleanup(
+            chunks, self._settings.extracted_images_dir, exclude=protected or ()
+        )
+        if planned:
+            telemetry.record_artifacts_retained(tenant_id, len(planned), reason_code)
+
+    def _protected_chunks(
+        self,
+        manifest: IngestionRunManifest | None,
+        confirmed: list[ManualChunk],
+        all_chunks: list[ManualChunk],
+    ) -> list[ManualChunk]:
+        """Protect confirmed chunks resolved from durable manifest plus in-memory set."""
+        protected = list(confirmed)
+        if manifest is None:
+            return protected
+        committed_ids = {
+            chunk_id
+            for record in manifest.latest_records()
+            if record.state == COMMIT_COMMITTED
+            for chunk_id in record.chunk_ids
+        }
+        protected.extend(chunk for chunk in all_chunks if str(chunk.chunk_id) in committed_ids)
+        return protected
+
+    def _completion_evidence(
+        self,
+        manifest: IngestionRunManifest | None,
+        *,
+        tenant_id: str,
+        run_closed: bool,
+        persisted_units: int,
+        sub_batches_failed: int,
+        sub_batches_quarantined: int,
+        windows_quarantined: int,
+        integrity_state: str,
+        aborted: bool = False,
+    ) -> CompletionEvidence:
+        evidence = evidence_from_manifest(
+            manifest,
+            run_closed=run_closed,
+            persisted_units=persisted_units,
+            sub_batches_failed=sub_batches_failed,
+            sub_batches_quarantined=sub_batches_quarantined,
+            integrity_state=integrity_state,
+            aborted=aborted,
+            tenant_id=tenant_id,
+        )
+        if windows_quarantined > 0:
+            evidence = replace(
+                evidence,
+                windows_quarantined=evidence.windows_quarantined + windows_quarantined,
+            )
+        return evidence
+
+    def _verify_integrity(self, manifest: IngestionRunManifest | None) -> str:
+        if manifest is None:
+            return INTEGRITY_OK
+        report = (
+            self._integrity_verifier.verify(manifest)
+            if self._integrity_verifier is not None
+            else verify_manifest(manifest)
+        )
+        return report.state
 
     def _commit_window(
         self,
@@ -711,8 +803,7 @@ class IngestManualUseCase:
             )
         except Exception as e:
             logger.error(
-                "INGEST_ERROR | source=%s | error_type=%s",
-                os.path.basename(path_str),
+                "INGEST_ERROR | source=opaque | error_type=%s",
                 type(e).__name__,
             )
             raise
@@ -777,6 +868,7 @@ class IngestManualUseCase:
         sub_batches_committed = 0
         sub_batches_failed = 0
         sub_batches_quarantined = 0
+        windows_quarantined_count = 0
         embedded_chars = 0
         lock = Lock()
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
@@ -813,18 +905,12 @@ class IngestManualUseCase:
                     failed_files.append(pstr)
                     continue
                 if not os.path.exists(pstr):
-                    logger.warning(
-                        "INGEST_SKIP | action=missing | source=%s",
-                        os.path.basename(pstr),
-                    )
+                    logger.warning("INGEST_SKIP | action=missing | source=opaque")
                     controlled_exceptions += 1
                     failed_files.append(pstr)
                     continue
                 if not os.path.isfile(pstr):
-                    logger.warning(
-                        "INGEST_SKIP | action=not_a_file | source=%s",
-                        os.path.basename(pstr),
-                    )
+                    logger.warning("INGEST_SKIP | action=not_a_file | source=opaque")
                     controlled_exceptions += 1
                     failed_files.append(pstr)
                     continue
@@ -1033,8 +1119,7 @@ class IngestManualUseCase:
                                     resumed_units += outcome.resumed_units
                                     window_maturity.update(outcome.maturity)
                                 logger.info(
-                                    "INGEST_EXTRACT | source=%s | chunks=%d",
-                                    os.path.basename(outcome.path),
+                                    "INGEST_EXTRACT | source=opaque | chunks=%d",
                                     outcome.chunk_count,
                                 )
                             except LLMInferenceError:
@@ -1063,6 +1148,7 @@ class IngestManualUseCase:
                     # partial or degraded enrichment, while preserving earlier checkpoints.
                     if window_degraded > 0:
                         telemetry.record_window_quarantined(tenant_id)
+                        windows_quarantined_count += 1
                         quarantined_chunks.extend(window_chunks)
                         continue
 
@@ -1092,54 +1178,79 @@ class IngestManualUseCase:
                             f"Ventana {window_index + 1}/{windows} persistida.",
                         )
             except LLMInferenceError:
-                self._cleanup_artifacts(
+                abort_integrity = self._verify_integrity(manifest)
+                abort_evidence = self._completion_evidence(
+                    manifest,
+                    tenant_id=tenant_id,
+                    run_closed=False,
+                    persisted_units=indexed_chunks,
+                    sub_batches_failed=sub_batches_failed,
+                    sub_batches_quarantined=sub_batches_quarantined,
+                    windows_quarantined=windows_quarantined_count,
+                    integrity_state=abort_integrity,
+                    aborted=True,
+                )
+                abort_state = decide_completion(abort_evidence)
+                abort_retention = decide_retention(
+                    abort_state,
+                    cleanup_enabled=bool(
+                        getattr(self._settings, "ingest_artifact_cleanup_enabled", True)
+                    ),
+                )
+                self._retain_artifacts(
                     tenant_id,
-                    window_all_chunks + quarantined_chunks,
+                    window_all_chunks + quarantined_chunks + all_chunks,
                     telemetry,
-                    protected=confirmed_chunks,
+                    protected=self._protected_chunks(manifest, confirmed_chunks, all_chunks),
+                    reason_code=abort_retention,
                 )
                 summary_started = time.perf_counter()
                 logger.info(
                     telemetry.render_summary(
                         tenant_id,
-                        action="aborted",
+                        action=abort_state,
                         elapsed_ms=(time.perf_counter() - extract_started) * 1000,
                         reference_inference_ms=reference_inference_ms,
                         windows=windows,
                         window_size=window_size,
                         run_id=run_id,
                         baseline=pacer.baseline_status(tenant_id),
+                        completion_state=abort_state,
+                        retention_state=abort_retention,
+                        windows_open=abort_evidence.windows_open,
                     )
                 )
                 telemetry_seconds += time.perf_counter() - summary_started
                 if manifest is not None:
                     logger.info("INGEST_MANIFEST | action=left_open | reason=aborted")
                 raise
-            if quarantined_chunks:
-                self._cleanup_artifacts(
-                    tenant_id, quarantined_chunks, telemetry, protected=confirmed_chunks
+            integrity_state = self._verify_integrity(manifest)
+            if integrity_state != INTEGRITY_OK:
+                logger.warning(
+                    "INGEST_MANIFEST | action=integrity_failed | reason=%s",
+                    integrity_state,
                 )
-            summary_started = time.perf_counter()
-            logger.info(
-                telemetry.render_summary(
-                    tenant_id,
-                    action="completed",
-                    elapsed_ms=(time.perf_counter() - extract_started) * 1000,
-                    reference_inference_ms=reference_inference_ms,
-                    windows=windows,
-                    window_size=window_size,
-                    run_id=run_id,
-                    baseline=pacer.baseline_status(tenant_id),
-                )
+            cleanup_enabled = bool(getattr(self._settings, "ingest_artifact_cleanup_enabled", True))
+            has_quarantine = (
+                integrity_state != INTEGRITY_OK
+                or sub_batches_quarantined > 0
+                or windows_quarantined_count > 0
+                or bool(quarantined_chunks)
             )
-            telemetry_seconds += time.perf_counter() - summary_started
-            observed = telemetry.effective_inference_ms(tenant_id)
-            if observed is not None:
-                self._reference_inference_ms[tenant_id] = observed
+            run_closed = False
             if manifest is not None and self._manifest_store is not None:
-                if sub_batches_failed == 0 and sub_batches_quarantined == 0:
+                if has_quarantine:
+                    try:
+                        self._manifest_store.close_run(tenant_id, run_id, RUN_QUARANTINED)
+                    except Exception as exc:
+                        logger.warning(
+                            "INGEST_MANIFEST | action=close_failed | error_type=%s",
+                            type(exc).__name__,
+                        )
+                elif sub_batches_failed == 0:
                     try:
                         self._manifest_store.close_run(tenant_id, run_id, RUN_COMPLETED)
+                        run_closed = True
                     except Exception as exc:
                         logger.warning(
                             "INGEST_MANIFEST | action=close_failed | error_type=%s",
@@ -1152,6 +1263,52 @@ class IngestManualUseCase:
                         sub_batches_failed,
                         sub_batches_quarantined,
                     )
+
+            evidence = self._completion_evidence(
+                manifest,
+                tenant_id=tenant_id,
+                run_closed=run_closed,
+                persisted_units=indexed_chunks,
+                sub_batches_failed=sub_batches_failed,
+                sub_batches_quarantined=sub_batches_quarantined,
+                windows_quarantined=windows_quarantined_count,
+                integrity_state=integrity_state,
+            )
+            completion_state = decide_completion(evidence)
+            retention_state = decide_retention(completion_state, cleanup_enabled=cleanup_enabled)
+            protected = self._protected_chunks(manifest, confirmed_chunks, all_chunks)
+            if retention_state == RETENTION_CLEANED and not self._cleanup_artifacts(
+                tenant_id, all_chunks, telemetry, protected=protected
+            ):
+                retention_state = RETENTION_CLEANUP_FAILED
+            if retention_state != RETENTION_CLEANED:
+                self._retain_artifacts(
+                    tenant_id,
+                    all_chunks,
+                    telemetry,
+                    protected=protected,
+                    reason_code=retention_state,
+                )
+            summary_started = time.perf_counter()
+            logger.info(
+                telemetry.render_summary(
+                    tenant_id,
+                    action=completion_state,
+                    elapsed_ms=(time.perf_counter() - extract_started) * 1000,
+                    reference_inference_ms=reference_inference_ms,
+                    windows=windows,
+                    window_size=window_size,
+                    run_id=run_id,
+                    baseline=pacer.baseline_status(tenant_id),
+                    completion_state=completion_state,
+                    retention_state=retention_state,
+                    windows_open=evidence.windows_open,
+                )
+            )
+            telemetry_seconds += time.perf_counter() - summary_started
+            observed = telemetry.effective_inference_ms(tenant_id)
+            if observed is not None:
+                self._reference_inference_ms[tenant_id] = observed
             extract_seconds = time.perf_counter() - extract_started
 
         visual_chunks = sum(1 for chunk in all_chunks if chunk.is_visual)

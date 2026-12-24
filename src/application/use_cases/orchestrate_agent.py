@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6 · [[spec-technical-debt]]
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] · [[spec-phase4-c-visual-role-lifecycle]]
 # Contract: [[spec-contracts-schemas]] §10.7
 # src/application/use_cases/orchestrate_agent.py
 import logging
@@ -6,6 +7,7 @@ import math
 import time
 import uuid
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from src.application.dtos.agent_dtos import (
@@ -16,13 +18,27 @@ from src.application.dtos.agent_dtos import (
 from src.domain.exceptions.core_errors import DomainBaseError, UnsupportedVisionModelError
 from src.domain.models.document import ManualChunk
 from src.domain.models.embedding import EmbeddingVector
+from src.domain.models.service_status import LLMServiceStatus
 from src.domain.models.telemetry import LLMCallMetrics, PhaseTimings, TurnTrace
 from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.vector_repository import IVectorRepository
+from src.domain.ports.vision_readiness import IVisionReadinessProvider
 from src.domain.ports.visual_enrichment_ledger import IVisualCoverageReader
 from src.domain.services.citation_renderer import CitationRenderer
+from src.domain.services.query_intent import (
+    EXEMPT_AVAILABILITY,
+    EXEMPT_CAPABILITIES,
+    EXEMPT_NONE,
+    classify_exempt_intent,
+)
+from src.domain.services.vision_readiness import (
+    VISION_MEMORY_BUDGET_EXCEEDED,
+    VISION_OUTCOME_DEFER,
+    VisionReadinessDecision,
+    evaluate_vision_readiness,
+)
 from src.domain.services.visual_coverage import (
     MetadataVisualCoverageReader,
     coverage_annotation,
@@ -36,6 +52,20 @@ logger = logging.getLogger(__name__)
 ALLOWED_TOOLS = frozenset({"buscar_manual", "analizar_imagen", "responder_directo"})
 
 VISUAL_INTENT_PAGE_CHUNKS = 3
+
+ABSENCE_MESSAGE = "No hay informacion relevante en los documentos para responder."
+ROUTER_UNAVAILABLE_MESSAGE = (
+    "Aviso del sistema: el enrutador de consultas no esta disponible; "
+    "no se pudo evaluar la evidencia documental. Intente de nuevo."
+)
+VISION_REJECT_MESSAGE = (
+    "Aviso del sistema: el rol visual no esta disponible; no se adjuntaron images "
+    "ni se realizo inferencia de prueba (codigo: vision_role_unavailable)."
+)
+VISION_BUDGET_EXCEEDED_MESSAGE = (
+    "Aviso del sistema: presupuesto de memoria insuficiente para activar vision; "
+    "degradacion trazable sin carga del modelo (codigo: vision_memory_budget_exceeded)."
+)
 
 
 def _clip_context(text: str, max_chars: int) -> str:
@@ -71,6 +101,7 @@ class OrchestrateAgentUseCase:
         embedding: IEmbeddingService,
         settings: Settings,
         coverage_reader: IVisualCoverageReader | None = None,
+        readiness_provider: IVisionReadinessProvider | None = None,
     ) -> None:
         self._llm: ILLMEngine = llm_engine
         self._repo: IVectorRepository = vector_repo
@@ -79,13 +110,20 @@ class OrchestrateAgentUseCase:
         self._coverage_reader: IVisualCoverageReader = (
             coverage_reader or MetadataVisualCoverageReader()
         )
+        self._readiness_provider = readiness_provider
 
     def execute(self, payload: InboundPayloadDTO) -> OutboundResponseDTO:
         turn_id = uuid.uuid4().hex
         has_image: bool = payload.image_path is not None
         intent_decision = detect_visual_intent(payload.user_input)
         visual_intent = intent_decision.is_visual
+        exempt = classify_exempt_intent(
+            payload.user_input, has_image=has_image, visual_intent=visual_intent
+        )
+        exempt_category = exempt.category
         start_time = time.perf_counter()
+        if exempt_category != EXEMPT_NONE:
+            return self._respond_exempt(exempt_category, turn_id, start_time)
 
         routing_seconds = 0.0
         embedding_seconds = 0.0
@@ -106,6 +144,12 @@ class OrchestrateAgentUseCase:
         router_degraded = False
         vision_degraded = False
         error_code: str | None = None
+        evidence_state = "unknown_degraded"
+        degradation_code: str | None = None
+        effective_degraded_phase = "none"
+        vision_outcome = "none"
+        precheck_seconds = 0.0
+        vision_decision = None
 
         try:
             routing_start = time.perf_counter()
@@ -134,6 +178,7 @@ class OrchestrateAgentUseCase:
                 # Report the transport root cause (timeout, unavailable,
                 # circuit open, ...) instead of only the exception class.
                 error_code = self._router_root_cause(router_metrics, error_code)
+                degradation_code = error_code
                 logger.warning(
                     "ROUTER_FALLBACK | turn_id=%s | tool=%s | reason=%s",
                     turn_id,
@@ -310,29 +355,72 @@ class OrchestrateAgentUseCase:
 
                     if visual_evidence:
                         target = visual_evidence[0]
-                        current_phase = "vision"
-                        vision_start = time.perf_counter()
-                        try:
-                            vision_analysis = self._llm.analyze_image(
-                                target.analysis_path,
-                                question=payload.user_input,
-                            )
-                        except UnsupportedVisionModelError:
-                            vision_degraded = True
-                            error_code = "vision_unsupported"
-                            logger.warning(
-                                "VISION_FALLBACK | turn_id=%s | phase=vision | "
-                                "reason=vision_unsupported",
+                        textual_basis = any(not c.is_visual for c in candidates)
+                        readiness_decision = self._readiness_decision(textual_basis)
+                        vision_decision = readiness_decision
+                        if readiness_decision is not None:
+                            precheck_seconds = readiness_decision.precheck_seconds
+                            logger.info(
+                                "VISION_PRECHECK | turn_id=%s | action=%s | code=%s "
+                                "| precheck_ms=%.1f",
                                 turn_id,
+                                readiness_decision.outcome,
+                                readiness_decision.code,
+                                precheck_seconds * 1000.0,
                             )
-                        finally:
-                            vision_analysis_seconds = time.perf_counter() - vision_start
-                            vision_metrics = self._llm.consume_call_metrics()
-                            if vision_metrics is not None:
-                                vision_analysis_seconds = max(
-                                    0.0,
-                                    vision_analysis_seconds - vision_metrics.queue_wait_seconds,
+                            if not readiness_decision.ready:
+                                vision_outcome = readiness_decision.outcome
+                                if vision_outcome != VISION_OUTCOME_DEFER:
+                                    return self._vision_blocked(
+                                        turn_id=turn_id,
+                                        used_tool=used_tool,
+                                        decision=readiness_decision,
+                                        start_time=start_time,
+                                        context_chars=context_chars,
+                                        truncated_chunks=truncated_chunks,
+                                        exempt_category=exempt_category,
+                                        visual_evidence=visual_evidence,
+                                        citation_chunks=citation_chunks,
+                                        precheck_seconds=precheck_seconds,
+                                        routing_seconds=routing_seconds,
+                                        embedding_seconds=embedding_seconds,
+                                        retrieval_seconds=retrieval_seconds,
+                                        evidence_seconds=evidence_seconds,
+                                        prompt_seconds=prompt_seconds,
+                                    )
+                                vision_degraded = True
+                                error_code = readiness_decision.code
+                                degradation_code = readiness_decision.code
+                                effective_degraded_phase = "vision"
+                                logger.warning(
+                                    "VISION_FALLBACK | turn_id=%s | phase=vision | reason=%s",
+                                    turn_id,
+                                    readiness_decision.code,
                                 )
+                        if vision_outcome != VISION_OUTCOME_DEFER:
+                            current_phase = "vision"
+                            vision_start = time.perf_counter()
+                            try:
+                                vision_analysis = self._llm.analyze_image(
+                                    target.analysis_path,
+                                    question=payload.user_input,
+                                )
+                            except UnsupportedVisionModelError:
+                                vision_degraded = True
+                                error_code = "vision_unsupported"
+                                logger.warning(
+                                    "VISION_FALLBACK | turn_id=%s | phase=vision | "
+                                    "reason=vision_unsupported",
+                                    turn_id,
+                                )
+                            finally:
+                                vision_analysis_seconds = time.perf_counter() - vision_start
+                                vision_metrics = self._llm.consume_call_metrics()
+                                if vision_metrics is not None:
+                                    vision_analysis_seconds = max(
+                                        0.0,
+                                        vision_analysis_seconds - vision_metrics.queue_wait_seconds,
+                                    )
 
                         current_phase = "prompt"
                         prompt_start = time.perf_counter()
@@ -378,18 +466,121 @@ class OrchestrateAgentUseCase:
             elif used_tool == "responder_directo":
                 contexto_sintesis = ["No se requieren herramientas externas."]
 
+            has_context = bool(contexto_sintesis)
+            if router_degraded:
+                effective_degraded_phase = "router"
+                evidence_state = "present" if has_context else "unknown_degraded"
+                degradation_code = error_code
+            elif vision_degraded:
+                effective_degraded_phase = "vision"
+                evidence_state = "present" if has_context else "unknown_degraded"
+                degradation_code = error_code or "vision_unsupported"
+            else:
+                effective_degraded_phase = "none"
+                evidence_state = "present" if has_context else "absent"
+                degradation_code = None if has_context else "evidence_absent"
+
+            total_seconds = time.perf_counter() - start_time
+            current_phase = "complete"
+            timings = PhaseTimings(
+                routing_seconds=routing_seconds,
+                embedding_seconds=embedding_seconds,
+                retrieval_seconds=retrieval_seconds,
+                evidence_seconds=evidence_seconds,
+                prompt_seconds=prompt_seconds,
+                image_prep_seconds=image_prep_seconds,
+                vision_analysis_seconds=vision_analysis_seconds,
+                inference_seconds=inference_seconds,
+                total_seconds=total_seconds,
+            )
+            if router_degraded and not has_context:
+                logger.info(
+                    TurnTrace(
+                        turn_id=turn_id,
+                        tool=used_tool,
+                        timings=timings,
+                        context_chars=context_chars,
+                        truncated_chunks=truncated_chunks,
+                        degraded=True,
+                        degraded_phase="router",
+                        error_code=error_code,
+                        status="degraded",
+                        evidence_state="unknown_degraded",
+                        degradation_code=error_code,
+                        exempt_category=exempt_category,
+                    ).format_line()
+                )
+                coverage = self._coverage_reader.coverage(citation_chunks)
+                return OutboundResponseDTO(
+                    response_text=ROUTER_UNAVAILABLE_MESSAGE,
+                    is_degraded=True,
+                    used_tool=used_tool,
+                    error_log=error_code,
+                    elapsed_seconds=total_seconds,
+                    timings=timings,
+                    visual_evidence=visual_evidence,
+                    turn_id=turn_id,
+                    visual_coverage=coverage.state,
+                    pending_visual_chunks=coverage.pending_visual,
+                    evidence_state="unknown_degraded",
+                    degradation_code=error_code,
+                    degraded_phase="router",
+                    exempt_category=exempt_category,
+                )
+
+            attach_images = used_tool == "analizar_imagen"
+            if attach_images and vision_decision is None and self._readiness_provider is not None:
+                readiness_decision = self._readiness_decision(has_context)
+                vision_decision = readiness_decision
+                if readiness_decision is not None:
+                    precheck_seconds = readiness_decision.precheck_seconds
+                    timings = replace(timings, precheck_seconds=precheck_seconds)
+                    logger.info(
+                        "VISION_PRECHECK | turn_id=%s | action=%s | code=%s | precheck_ms=%.1f",
+                        turn_id,
+                        readiness_decision.outcome,
+                        readiness_decision.code,
+                        precheck_seconds * 1000.0,
+                    )
+            elif vision_decision is not None:
+                readiness_decision = vision_decision
+            else:
+                readiness_decision = None
+            if readiness_decision is not None and not readiness_decision.ready:
+                attach_images = False
+                contexto_sintesis = [
+                    "\n".join(line for line in item.splitlines() if "IMAGE_PATHS:" not in line)
+                    for item in contexto_sintesis
+                ]
+                degradation_code = readiness_decision.code
+                effective_degraded_phase = "vision"
+                error_code = readiness_decision.code
+
             current_phase = "inference"
-            generation_started_at = time.perf_counter()
-            respuesta_final = self._llm.generate_response(
-                contexto_sintesis,
-                payload.user_input,
-                attach_images=(used_tool == "analizar_imagen"),
-            )
-            generation_wall = time.perf_counter() - generation_started_at
-            generation_metrics = self._llm.consume_call_metrics()
-            image_prep_seconds, inference_seconds, image_stats = self._split_generation(
-                generation_wall, generation_metrics
-            )
+            image_stats = self._empty_image_stats()
+            if not has_context:
+                respuesta_final = ABSENCE_MESSAGE
+            else:
+                generation_started_at = time.perf_counter()
+                respuesta_final = self._llm.generate_response(
+                    contexto_sintesis,
+                    payload.user_input,
+                    attach_images=attach_images,
+                )
+                generation_wall = time.perf_counter() - generation_started_at
+                generation_metrics = self._llm.consume_call_metrics()
+                image_prep_seconds, inference_seconds, image_stats = self._split_generation(
+                    generation_wall, generation_metrics
+                )
+                if generation_metrics is not None:
+                    timings = replace(
+                        timings,
+                        precheck_seconds=max(timings.precheck_seconds, precheck_seconds)
+                        + max(0.0, generation_metrics.precheck_seconds),
+                        fallback_seconds=max(0.0, generation_metrics.fallback_seconds),
+                    )
+                elif precheck_seconds > 0.0:
+                    timings = replace(timings, precheck_seconds=precheck_seconds)
 
             respuesta_final, citation_stats = CitationRenderer(citation_chunks).render(
                 respuesta_final
@@ -410,19 +601,8 @@ class OrchestrateAgentUseCase:
 
             total_seconds = time.perf_counter() - start_time
             current_phase = "complete"
-            turn_degraded = router_degraded or vision_degraded
-            degraded_phase = "router" if router_degraded else "vision" if vision_degraded else None
-            timings = PhaseTimings(
-                routing_seconds=routing_seconds,
-                embedding_seconds=embedding_seconds,
-                retrieval_seconds=retrieval_seconds,
-                evidence_seconds=evidence_seconds,
-                prompt_seconds=prompt_seconds,
-                image_prep_seconds=image_prep_seconds,
-                vision_analysis_seconds=vision_analysis_seconds,
-                inference_seconds=inference_seconds,
-                total_seconds=total_seconds,
-            )
+            turn_degraded = router_degraded or vision_degraded or vision_outcome != "none"
+            degraded_phase = effective_degraded_phase if turn_degraded else None
             trace = TurnTrace(
                 turn_id=turn_id,
                 tool=used_tool,
@@ -438,6 +618,12 @@ class OrchestrateAgentUseCase:
                 degraded_phase=degraded_phase,
                 error_code=error_code,
                 status="degraded" if turn_degraded else "ok",
+                evidence_state=evidence_state,
+                degradation_code=degradation_code,
+                exempt_category=exempt_category,
+                vision_outcome=vision_outcome,
+                precheck_seconds=precheck_seconds,
+                fallback_seconds=timings.fallback_seconds,
             )
             logger.info(trace.format_line())
 
@@ -462,6 +648,11 @@ class OrchestrateAgentUseCase:
                 turn_id=turn_id,
                 visual_coverage=coverage.state,
                 pending_visual_chunks=coverage.pending_visual,
+                evidence_state=evidence_state,
+                degradation_code=degradation_code,
+                degraded_phase=effective_degraded_phase,
+                exempt_category=exempt_category,
+                vision_outcome=vision_outcome,
             )
 
         except DomainBaseError as exc:
@@ -488,6 +679,7 @@ class OrchestrateAgentUseCase:
                 current_phase,
                 code,
             )
+            phase, degradation_code = self._failure_attribution(current_phase, code)
             logger.info(
                 TurnTrace(
                     turn_id=turn_id,
@@ -496,9 +688,12 @@ class OrchestrateAgentUseCase:
                     context_chars=context_chars,
                     truncated_chunks=truncated_chunks,
                     degraded=True,
-                    degraded_phase=current_phase,
+                    degraded_phase=phase,
                     error_code=code,
                     status="error",
+                    evidence_state="unknown_degraded",
+                    degradation_code=degradation_code,
+                    exempt_category=exempt_category,
                 ).format_line()
             )
             return self._handle_graceful_degradation(
@@ -507,6 +702,9 @@ class OrchestrateAgentUseCase:
                 elapsed_seconds=total_seconds,
                 timings=timings,
                 visual_evidence=visual_evidence,
+                degraded_phase=phase,
+                degradation_code=degradation_code,
+                exempt_category=exempt_category,
             )
         except Exception as exc:
             code = type(exc).__name__
@@ -530,6 +728,7 @@ class OrchestrateAgentUseCase:
                 current_phase,
                 code,
             )
+            phase, degradation_code = self._failure_attribution(current_phase, code)
             logger.info(
                 TurnTrace(
                     turn_id=turn_id,
@@ -538,9 +737,12 @@ class OrchestrateAgentUseCase:
                     context_chars=context_chars,
                     truncated_chunks=truncated_chunks,
                     degraded=True,
-                    degraded_phase=current_phase,
+                    degraded_phase=phase,
                     error_code=code,
                     status="error",
+                    evidence_state="unknown_degraded",
+                    degradation_code=degradation_code,
+                    exempt_category=exempt_category,
                 ).format_line()
             )
             return self._handle_graceful_degradation(
@@ -549,6 +751,9 @@ class OrchestrateAgentUseCase:
                 elapsed_seconds=total_seconds,
                 timings=timings,
                 visual_evidence=visual_evidence,
+                degraded_phase=phase,
+                degradation_code=degradation_code,
+                exempt_category=exempt_category,
             )
 
     @staticmethod
@@ -867,6 +1072,9 @@ class OrchestrateAgentUseCase:
         elapsed_seconds: float,
         timings: PhaseTimings,
         visual_evidence: tuple[VisualEvidenceDTO, ...],
+        degraded_phase: str = "none",
+        degradation_code: str | None = None,
+        exempt_category: str = "none",
     ) -> OutboundResponseDTO:
         return OutboundResponseDTO(
             response_text=(
@@ -878,4 +1086,165 @@ class OrchestrateAgentUseCase:
             elapsed_seconds=elapsed_seconds,
             timings=timings,
             visual_evidence=visual_evidence,
+            evidence_state="unknown_degraded",
+            degradation_code=degradation_code or error_code,
+            degraded_phase=degraded_phase,
+            exempt_category=exempt_category,
+        )
+
+    def _readiness_decision(self, has_textual_basis: bool) -> VisionReadinessDecision | None:
+        """Perform at most one passive readiness probe per turn."""
+        if self._readiness_provider is None:
+            return None
+        return evaluate_vision_readiness(
+            self._readiness_provider.check_vision_readiness(),
+            has_textual_basis=has_textual_basis,
+            lane="query",
+        )
+
+    def _vision_blocked(
+        self,
+        *,
+        turn_id: str,
+        used_tool: str,
+        decision: VisionReadinessDecision,
+        start_time: float,
+        context_chars: int,
+        truncated_chunks: int,
+        exempt_category: str,
+        visual_evidence: tuple[VisualEvidenceDTO, ...],
+        citation_chunks: list[ManualChunk],
+        precheck_seconds: float,
+        routing_seconds: float,
+        embedding_seconds: float,
+        retrieval_seconds: float,
+        evidence_seconds: float,
+        prompt_seconds: float,
+    ) -> OutboundResponseDTO:
+        """Controlled reject or traceable degradation without vision inference."""
+        timings = PhaseTimings(
+            routing_seconds=routing_seconds,
+            embedding_seconds=embedding_seconds,
+            retrieval_seconds=retrieval_seconds,
+            evidence_seconds=evidence_seconds,
+            prompt_seconds=prompt_seconds,
+            precheck_seconds=precheck_seconds,
+            total_seconds=time.perf_counter() - start_time,
+        )
+        message = (
+            VISION_BUDGET_EXCEEDED_MESSAGE
+            if decision.code == VISION_MEMORY_BUDGET_EXCEEDED
+            else VISION_REJECT_MESSAGE
+        )
+        logger.info(
+            TurnTrace(
+                turn_id=turn_id,
+                tool=used_tool,
+                timings=timings,
+                context_chars=context_chars,
+                truncated_chunks=truncated_chunks,
+                degraded=True,
+                degraded_phase="vision",
+                error_code=decision.code,
+                status="degraded",
+                evidence_state="unknown_degraded",
+                degradation_code=decision.code,
+                exempt_category=exempt_category,
+                vision_outcome=decision.outcome,
+                precheck_seconds=precheck_seconds,
+            ).format_line()
+        )
+        coverage = self._coverage_reader.coverage(citation_chunks)
+        return OutboundResponseDTO(
+            response_text=message,
+            is_degraded=True,
+            used_tool=used_tool,
+            error_log=decision.code,
+            elapsed_seconds=time.perf_counter() - start_time,
+            timings=timings,
+            visual_evidence=visual_evidence,
+            turn_id=turn_id,
+            visual_coverage=coverage.state,
+            pending_visual_chunks=coverage.pending_visual,
+            evidence_state="unknown_degraded",
+            degradation_code=decision.code,
+            degraded_phase="vision",
+            exempt_category=exempt_category,
+            vision_outcome=decision.outcome,
+        )
+
+    @staticmethod
+    def _failure_attribution(phase: str, code: str) -> tuple[str, str]:
+        """Map the failing phase into the closed SAD-17 phase/code taxonomy."""
+        if phase == "embedding":
+            return "embedding", "embedding_error"
+        if phase in {"retrieval", "evidence"}:
+            return "retrieval", "retrieval_error"
+        if phase in {"vision", "router"}:
+            return phase, code
+        return "none", code
+
+    @staticmethod
+    def _empty_image_stats() -> LLMCallMetrics:
+        return LLMCallMetrics(operation="generate")
+
+    def _availability_message(self) -> str:
+        """Passive role status without inference, role switch or documental lookup."""
+        try:
+            status = self._llm.check_role_availability()
+        except Exception:
+            status = LLMServiceStatus.unknown()
+        text_state = "disponible" if status.text.available else "no disponible"
+        vision_state = "disponible" if status.vision.available else "no disponible"
+        return (
+            f"Estado del servicio: rol de texto {text_state}; "
+            f"rol visual {vision_state}. Verificacion pasiva, sin inferencia de prueba."
+        )
+
+    def _respond_exempt(
+        self, category: str, turn_id: str, start_time: float
+    ) -> OutboundResponseDTO:
+        """Answer non-documental intents without router, retrieval or generation."""
+        if category == EXEMPT_AVAILABILITY:
+            response_text = self._availability_message()
+        elif category == EXEMPT_CAPABILITIES:
+            response_text = (
+                "Capacidades: respondo consultas sobre los manuales indexados, "
+                "presento evidencia visual asociada y analizo imagenes adjuntas "
+                "o indizadas con el modelo local disponible."
+            )
+        else:
+            response_text = (
+                "Estoy listo para ayudar. Puedo consultar los manuales indexados, "
+                "mostrar evidencia visual y analizar imagenes."
+            )
+        total_seconds = time.perf_counter() - start_time
+        timings = PhaseTimings(total_seconds=total_seconds)
+        logger.info(
+            "EXEMPT_INTENT | turn_id=%s | category=%s | tool=responder_directo",
+            turn_id,
+            category,
+        )
+        logger.info(
+            TurnTrace(
+                turn_id=turn_id,
+                tool="responder_directo",
+                timings=timings,
+                evidence_state="not_applicable",
+                degradation_code=None,
+                exempt_category=category,
+                status="ok",
+            ).format_line()
+        )
+        return OutboundResponseDTO(
+            response_text=response_text,
+            is_degraded=False,
+            used_tool="responder_directo",
+            elapsed_seconds=total_seconds,
+            timings=timings,
+            turn_id=turn_id,
+            evidence_state="not_applicable",
+            degradation_code=None,
+            degraded_phase="none",
+            exempt_category=category,
         )

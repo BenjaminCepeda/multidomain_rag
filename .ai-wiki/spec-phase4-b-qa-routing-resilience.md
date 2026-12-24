@@ -1,4 +1,4 @@
-# SAD-17 · Entregas A.2 y B.2: resiliencia de enrutamiento y diagnóstico en consulta (QA)
+# SAD-17 · Entregas A.2, B.2 y C (Adenda): resiliencia de enrutamiento y diagnóstico en consulta (QA)
 
 Nodo de la orden de estabilización (especificación en Entrega A, implementación TDD en Entrega B, rama `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase4-a-ingest-integrity]] (SAD-16) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 **Revertida**).
 
@@ -8,7 +8,7 @@ El caso de uso de orquestación aplica *fail-open* ante fallos del enrutador y p
 
 1. **Respuesta idéntica para causas distintas:** si el enrutador degrada y el flujo cae a `buscar_manual` sin candidatos, el adaptador devuelve el mismo mensaje de "sin información relevante" que cuando el corpus sí se consultó correctamente y no tenía evidencia. `OutboundResponseDTO` expone `is_degraded` y `error_log`, pero no una causa estructurada de ausencia de evidencia frente a indisponibilidad del enrutador, por lo que la interfaz no puede distinguirlos.
 2. **Sin separación de intenciones no documentales:** las consultas meta, de disponibilidad o de capacidades del sistema no están exentas de forma explícita de requerir recuperación documental o evidencia previa, lo que las somete innecesariamente al enrutador y al pipeline de búsqueda.
-3. **Presupuestos sin criterio de gobernanza:** los presupuestos vigentes (`llm_router_connect_timeout_seconds=1.5`, `llm_router_read_timeout_seconds=10.0` con rango `[8, 10]`, `llm_generation_read_timeout_seconds=120.0`, `llm_vision_read_timeout_seconds=120.0`, `llm_queue_timeout_seconds=120.0`, `llm_timeout_seconds=300`) forman una jerarquía acotada por `queue_timeout >= vision_read_timeout` y `max_cooldown <= queue_timeout`, pero no existe un criterio documental para autorizar ajustes operativos ni para separar la latencia del enrutador de la del resto del turno.
+3. **Presupuestos sin criterio de gobernanza:** los presupuestos vigentes (`llm_router_connect_timeout_seconds=1.5`, `llm_router_read_timeout_seconds=10.0`, `llm_generation_read_timeout_seconds=120.0`, `llm_vision_read_timeout_seconds=120.0`, `llm_queue_timeout_seconds=120.0`, `llm_timeout_seconds=300`) forman una jerarquía acotada por `queue_timeout >= vision_read_timeout` y `max_cooldown <= queue_timeout`, pero el bloqueo rígido `[8, 10] s` del enrutador impedía ajustar la latencia/contención mediante `.env` sin modificar código, y no existía un criterio documental para autorizar ajustes operativos ni para separar la latencia del enrutador de la del resto del turno. La **Adenda C** sustituye ese bloqueo por cotas gobernadas y validadas (§4 y §11).
 
 ## 2. Separación de intenciones exentas de recuperación
 
@@ -45,11 +45,12 @@ Los resultados del turno se clasifican en tres planos ortogonales y **mutuamente
 
 ## 4. Gobernanza de presupuestos de enrutamiento
 
-**Criterio de revisión antes de cualquier ajuste operativo:**
-1. **Preservar la jerarquía validada:** el presupuesto de lectura del enrutador permanece estrictamente inferior al de generación/visión, y la cola cubre como mínimo el presupuesto de visión (`llm_queue_timeout_seconds >= llm_vision_read_timeout_seconds`, `ingest_adaptive_cooldown_max_ms / 1000 <= llm_queue_timeout_seconds`, `ingest_adaptive_cooldown_budget_ms >= ingest_adaptive_cooldown_max_ms`). El rango actual del enrutador (`[8, 10] s` de lectura) y los valores vigentes `.env` (`120.0 s` visión/cola, `300 s` texto) no se modifican en esta entrega.
-2. **No alterar el perfil validado:** razonamiento, contexto y muestreo del modelo de consulta se mantienen intactos; ningún ajuste de timeout compensa un role switch no verificado (ver SAD-18).
-3. **Evidencia exigida para proponer cambios:** distribución de latencia del enrutador (p50/p95), tasa de *fail-open* y causa predominante, tasa de `evidence_absent` verificada y correlación con contención de cola, recogida en modo secuencial y sin inferencia real durante la Entrega A.
-4. **Decisión trazable:** cualquier cambio de presupuesto requiere spec registrada en [[.ai-wiki/00-spec-matrix]], bitácora en `MEMORY.md` y validación comparativa antes de fusionarse; los ajustes no pueden hacerse por observación anecdótica de una sola consulta.
+**Criterio de gobernanza (Adenda C, sustituye el bloqueo rígido `[8, 10] s`):**
+1. **Configurabilidad con cotas gobernadas:** todos los presupuestos y tiempos de lectura/contención del enrutador se cargan desde variables de entorno mediante `Settings` y se inyectan en `LocalLLMAdapter` a través de `CompositionRoot`, sin literales hardcoded en el adaptador cuando hay configuración. Las cotas superiores/inferiores son `llm_router_connect_timeout_seconds ∈ (0, 30]`, `llm_router_read_timeout_seconds ∈ (0, 60]`, `llm_router_failure_threshold ∈ [1, 20]` y `llm_router_recovery_seconds ∈ [1, 600]`. La ventana de clasificación `llm_router_max_tokens ∈ [32, 48]` permanece acotada porque es una cota del sobre JSON, no un timeout.
+2. **INV-B4 (jerarquía gobernada y validada):** `router_connect < router_read`, `router_read < min(effective_generation_read, vision_read)` y `router_read <= queue_timeout`; se preservan además `queue_timeout >= vision_read`, `max_cooldown / 1000 <= queue_timeout` y `cooldown_budget >= max_cooldown`. Cualquier combinación que viole estas cotas se rechaza en la validación de `Settings` antes de construir el grafo de objetos; los errores de validación son mensajes cerrados sin valores sensibles.
+3. **No alterar el perfil validado:** razonamiento, contexto, `enable_thinking=False` y muestreo del modelo de consulta se mantienen intactos; ningún ajuste de timeout compensa un role switch no verificado (ver SAD-18). Los valores por defecto y los de `.env` reproducen la jerarquía operativa vigente (`1.5 s` conexión / `10.0 s` lectura de enrutador, `120.0 s` visión/cola, `300 s` texto efectivo, `3` fallos / `60 s` recuperación de *circuit breaker*).
+4. **Evidencia exigida para proponer cambios:** distribución de latencia del enrutador (p50/p95), tasa de *fail-open* y causa predominante, tasa de `evidence_absent` verificada y correlación con contención de cola, recogida en modo secuencial y sin inferencia real durante la validación.
+5. **Decisión trazable:** cualquier cambio de presupuesto requiere spec registrada en [[.ai-wiki/00-spec-matrix]], bitácora en `MEMORY.md` y validación comparativa antes de fusionarse; los ajustes no pueden hacerse por observación anecdótica de una sola consulta, ni pueden relajar la separación diagnóstica entre agotamiento del enrutador, fallo de recuperación y `evidence_absent` (§3).
 
 ## 5. Fronteras hexagonales e ISP
 
@@ -102,5 +103,41 @@ Los resultados del turno se clasifican en tres planos ortogonales y **mutuamente
 **Verificación funcional (validación secuencial sobre `data/smoke_test`, sin inferencia real):** `meta`, `availability` y `capabilities` con `router_calls=0`, `embedding_calls=0`, `evidence_state=not_applicable`; `router_timeout` → `evidence_state=unknown_degraded`, `degraded_phase=router`, mensaje distinto de ausencia; `evidence_absent` (`is_degraded=false`) frente a `evidence_present` (`is_degraded=false`); presupuestos intactos.
 
 Compuertas: `ruff` ✅ · `format` ✅ (160 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (454/454, 87.01%) · `just gate` ✅.
+
+## 11. Adenda C (Entrega C): parametrización del enrutador en `.env`
+
+Rama `feat/phase4-c-router-env-governance` desde `develop` @ `9f5d0de`. Cierra la brecha de la Entrega B: el enrutador disponía de campos tipados en `Settings`, pero `llm_router_read_timeout_seconds` estaba congelado a `[8, 10] s` y `.env` no declaraba las variables del enrutador ni las de lectura/contención alineadas, por lo que cualquier ajuste exigía tocar código.
+
+**Variables de entorno gobernadas (sin secretos):**
+
+| Variable | Cota validada | Default | Rol |
+|---|---|---|---|
+| `LLM_ROUTER_CONNECT_TIMEOUT_SECONDS` | `(0, 30]` | `1.5` | Conexión del enrutador |
+| `LLM_ROUTER_READ_TIMEOUT_SECONDS` | `(0, 60]` y `< min(generación, visión)`, `<= cola` | `10.0` | Lectura del enrutador (reemplaza `[8, 10]`) |
+| `LLM_ROUTER_MAX_TOKENS` | `[32, 48]` | `48` | Envolvente JSON de clasificación |
+| `LLM_ROUTER_FAILURE_THRESHOLD` | `[1, 20]` | `3` | Contención del *circuit breaker* |
+| `LLM_ROUTER_RECOVERY_SECONDS` | `[1, 600]` | `60.0` | Ventana de recuperación del *circuit breaker* |
+| `LLM_GENERATION_CONNECT_TIMEOUT_SECONDS` | `> 0` | `3.0` | Conexión de generación textual |
+| `LLM_GENERATION_READ_TIMEOUT_SECONDS` | `> 0`, `> router_read` | `120.0` | Lectura de generación textual (si se declara, gobierna sobre el legado; `.env` lo fija en `300.0` para conservar el efectivo vigente) |
+| `LLM_VISION_CONNECT_TIMEOUT_SECONDS` | `> 0` | `3.0` | Conexión de visión |
+| `LLM_VISION_READ_TIMEOUT_SECONDS` | `> 0` | `120.0` | Lectura de visión |
+| `LLM_QUEUE_TIMEOUT_SECONDS` | `> 0`, `>= visión` y `>= router_read` | `120.0` | Contención de cola bajo concurrencia 1 |
+| `LLM_TIMEOUT_SECONDS` | `>= 1` | `300` | Presupuesto global legado de texto |
+
+**Anclas materializadas (Adenda C):**
+
+| Capa | Ancla | Responsabilidad |
+|---|---|---|
+| Configuración | `src/infrastructure/config/settings.py` | Cotas gobernadas, `INV-B4` en `@model_validator`, propiedad tipada `effective_router_timeout_seconds` |
+| Infraestructura | `src/infrastructure/adapters/local_llm_adapter.py` | Consumo de `settings.effective_router_timeout_seconds` y presupuestos de *breaker*/generación/cola cargados de `.env`, sin literales en la ruta configurada |
+| Composición | `src/infrastructure/composition/root.py` | Inyección única de `Settings` al adaptador LLM (sin cambios de contrato) |
+| Entorno | `.env`, `.env.example`, `.ai-wiki/spec-local-environment.md`, `README.md` | Declaración y documentación de variables no sensibles, con la jerarquía validada |
+| Pruebas | `tests/unit/infrastructure/test_settings.py`, `tests/unit/infrastructure/test_local_llm_adapter_router_budget.py` | Carga desde entorno, cotas/invariantes rechazadas, inyección en el adaptador y preservación de `router_timeout` vs `evidence_absent` |
+
+**Verificación exigida (TDD Red→Green→Refactor):**
+- Valores configurables dentro de cotas (incluidos tiempos distintos de `[8, 10]`) y rechazo de combinaciones incoherentes con mensaje cerrado.
+- `LocalLLMAdapter` construido desde `Settings` cargadas de `.env` aplica los timeouts y el *circuit breaker* configurados en la petición HTTP real del adaptador (doble de sesión, sin inferencia real).
+- Separación diagnóstica intacta: `router_timeout` → `evidence_state=unknown_degraded`, `degraded_phase=router`, mensaje distinto de `evidence_absent` y de fallo de recuperación (`retrieval_error`/`embedding_error`).
+- Invariantes SAD-16 (cuarentena/retención/reanudación) y SAD-18 (concurrencia 1, verificación pasiva, sin role switch síncrono) sin regresión; Zero-Log y particionamiento multi-inquilino preservados.
 
 [[.ai-wiki/00-spec-matrix]]

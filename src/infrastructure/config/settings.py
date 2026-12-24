@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-local-environment]] · [[spec-legacy-baseline]]
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] §4/§11
 # src/infrastructure/config/settings.py
 from pathlib import Path
 
@@ -41,15 +42,14 @@ class Settings(BaseSettings):
     ingest_deferred_visual_batch_size: int = Field(default=8, ge=1, le=64)
     ingest_contention_diagnostics_enabled: bool = Field(default=True)
 
-    # --- Router governance ---
-    # Classification of three options never needs a long completion: the
-    # 32-48 token window leaves room for the JSON envelope without inviting
-    # reasoning blocks, and the read budget absorbs up to 10s of local load.
+    # --- Router governance (SAD-17 §4/§11: env-configurable under governed bounds) ---
+    # The 32-48 token window bounds the JSON classification envelope; timeouts
+    # and circuit-breaker contention are loaded from .env within validated caps.
     llm_router_max_tokens: int = Field(default=48, ge=32, le=48)
-    llm_router_connect_timeout_seconds: float = Field(default=1.5, gt=0)
-    llm_router_read_timeout_seconds: float = Field(default=10.0, ge=8.0, le=10.0)
+    llm_router_connect_timeout_seconds: float = Field(default=1.5, gt=0, le=30.0)
+    llm_router_read_timeout_seconds: float = Field(default=10.0, gt=0, le=60.0)
     llm_router_failure_threshold: int = Field(default=3, ge=1, le=20)
-    llm_router_recovery_seconds: float = Field(default=60.0, ge=1)
+    llm_router_recovery_seconds: float = Field(default=60.0, ge=1, le=600.0)
 
     # --- Inference budgets and concurrency ---
     llm_generation_connect_timeout_seconds: float = Field(default=3.0, gt=0)
@@ -154,7 +154,19 @@ class Settings(BaseSettings):
             raise ValueError("max cooldown must fit within queue timeout")
         if self.ingest_adaptive_cooldown_budget_ms < self.ingest_adaptive_cooldown_max_ms:
             raise ValueError("cooldown budget must cover at least one max wait")
+        self._validate_router_budget_hierarchy()
         return self
+
+    def _validate_router_budget_hierarchy(self) -> None:
+        """Enforce INV-B4: governed router timeouts stay below turn budgets."""
+        if self.llm_router_connect_timeout_seconds >= self.llm_router_read_timeout_seconds:
+            raise ValueError("router connect timeout must be < router read timeout")
+        if self.llm_router_read_timeout_seconds >= self.effective_generation_read_timeout_seconds:
+            raise ValueError("router read timeout must be < generation read timeout")
+        if self.llm_router_read_timeout_seconds >= self.llm_vision_read_timeout_seconds:
+            raise ValueError("router read timeout must be < vision read timeout")
+        if self.llm_router_read_timeout_seconds > self.llm_queue_timeout_seconds:
+            raise ValueError("router read timeout must fit within queue timeout")
 
     @property
     def effective_generation_read_timeout_seconds(self) -> float:
@@ -168,3 +180,11 @@ class Settings(BaseSettings):
         if "llm_generation_read_timeout_seconds" in self.model_fields_set:
             return self.llm_generation_read_timeout_seconds
         return float(self.llm_timeout_seconds)
+
+    @property
+    def effective_router_timeout_seconds(self) -> tuple[float, float]:
+        """Validated (connect, read) timeout pair injected into the LLM adapter."""
+        return (
+            self.llm_router_connect_timeout_seconds,
+            self.llm_router_read_timeout_seconds,
+        )

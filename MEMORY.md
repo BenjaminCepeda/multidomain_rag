@@ -4,18 +4,18 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 ---
 
-## 1. Estado del proyecto (2026-12-24)
+## 1. Estado del proyecto (2026-12-24, cierre de Fase 4 / Entrega C)
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `feat/phase4-stabilization-impl` (creada desde `develop` @ `61b8c50`, merge PR #66 con la Entrega A docs-only) |
-| Propósito de la rama | Entrega B: implementación TDD de SAD-16, SAD-17 y SAD-18 + validación funcional acotada sobre `data/smoke_test` |
-| Base de código | `develop` @ `61b8c50` (Entrega A registrada; línea base P3.C @ `6018278` en código, P3.D revertido) |
+| Rama de trabajo | `feat/phase4-c-router-env-governance` (creada desde `develop` @ `9f5d0de`, merge PR #67 con Entrega B) |
+| Propósito de la rama | Entrega C: Adenda SAD-17 (presupuestos/lectura/contención del enrutador configurables por `.env` bajo cotas gobernadas), `.env`/`.env.example` y cierre de Fase 4 |
+| Base de código | `develop` @ `9f5d0de` (Entrega B mergeada PR #67; SAD-16/17/18 implementadas, P3.D revertido) |
 | Wiki | 18 nodos en `.ai-wiki/` (SAD-09…SAD-14, SAD-16…SAD-18 activadas; SAD-15 **Revertida** en [[.ai-wiki/00-spec-matrix]] sin nodo propio); 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
-| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado (18 nodos, 0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
-| Compuertas | `ruff` ✅ · `format` ✅ (160 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (454/454, 87.01%) · `just gate` ✅ |
-| Pruebas | 454/454 pasan (66 nuevas frente a la línea base 388: SAD-16 cierre/retención/Zero-Log, SAD-17 exenciones/diferenciación, SAD-18 gate pasivo/degradación no destructiva y regresiones); cobertura 87.01% >= 80% |
-| PR | PRs previos mergeados (#53–#66, incl. P2, P2.1, P3.A, P3.B, P3.C, P3.D, su reverso y Entrega A docs-only). PR de esta rama (`feat/phase4-stabilization-impl`) lo crea/fusiona el Arquitecto; `AGENTS.md` §5 fija plantilla exacta de entrega en Inglés |
+| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado (18 nodos, 122 enlaces, 0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
+| Compuertas | `ruff` ✅ · `format` ✅ (161 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (472/472, 87.18%) · `just gate` ✅ |
+| Pruebas | 472/472 pasan (18 nuevas en Adenda C: cotas/invariantes `INV-B4`, carga desde entorno, inyección en `LocalLLMAdapter` y separación `router_timeout`/fallo de recuperación/`evidence_absent`); cobertura 87.18% >= 80% |
+| PR | PRs previos mergeados (#53–#67, incl. P2, P2.1, P3.A, P3.B, P3.C, P3.D, su reverso, Entrega A docs-only y Entrega B SAD-16/17/18). PR de esta rama (`feat/phase4-c-router-env-governance`) lo crea/fusiona el Arquitecto; `AGENTS.md` §5 fija plantilla exacta de entrega en Inglés |
 
 ---
 
@@ -64,6 +64,8 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 | 2026-12-23 | **Entrega A (solo especificación)** en `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1`: SAD-16 (integridad de cierre, cuarentena y retención condicionada al compromiso durable, taxonomía cerrada `committed|partial|quarantined|aborted`, bloqueo de purga con ventanas no comprometidas y trazabilidad de reentrada por generación), SAD-17 (intenciones `meta`/`availability`/`capabilities` exentas de recuperación, separación contractual entre `evidence_absent` y causas de enrutador/recuperación, y gobernanza de presupuestos sin cambios por defecto) y SAD-18 (verificación pasiva de residencia/presupuesto antes de activar rol visual, degradación no destructiva `defer`/`controlled_reject`/`traceable_degradation`, concurrencia 1 y exclusión mutua preservadas). Sin tocar código ni pruebas; anclas previstas registradas en la matriz y TDD diferido a la Entrega B. `just gate` ✅; `maas sync` ✅ 18 nodos. |
 
 | 2026-12-24 | **Entrega B (implementación TDD)** en `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`: SAD-16 (`ingest_completion.py`, cierre ligado a compromiso durable e integridad, taxonomía `committed|partial|quarantined|aborted`, purga solo en `committed`, retención en ventanas abiertas/parciales/cuarentenadas, protección de chunks confirmados, `retry_of` validado contra índices históricos y `source=opaque` en `INGEST_EXTRACT`/`INGEST_SKIP`/`INGEST_ERROR`); SAD-17 (`query_intent.py`, exención `meta|availability|capabilities` con prioridad visual, `evidence_state`/`degradation_code`/`degraded_phase`/`exempt_category` en DTO y `TurnTrace`, mensajes diferenciados frente a `evidence_absent` y presupuestos intactos); SAD-18 (`vision_readiness.py` + puerto segregado `IVisionReadinessProvider`, `DEFAULT_VISION_ROLE_ESTIMATED_MB=512`, gate pasivo `GET /models` en `LocalLLMAdapter` antes de `_activate`, `VisionReadinessError`, outcomes `defer|controlled_reject|traceable_degradation`, `precheck_seconds`/`fallback_seconds` y `readiness_provider=llm` en `CompositionRoot`). Validación funcional secuencial sobre `data/smoke_test` (páginas ≤2, sin inferencia VLM/LLM real ni reingestas masivas): committed 2 PDFs/12 chunks/7 derivados reales/`durable_terminal_state=completed`; abort con `artifacts_retained=10` y centinela preservado; exenciones 0 router/embedding calls; `router_timeout` → `unknown_degraded` con mensaje distinto de `evidence_absent`; `defer`/`controlled_reject`/`traceable_degradation` con `post_calls=0` y sin role switch; auditoría Zero-Log 71 registros, `forbidden_hits=[]`, `raw_sha256_hits=0`. Compuertas: `ruff` ✅, `format` ✅ (160), `mypy` ✅ (75), `pytest` ✅ 454/454 (87.01%), `just gate` ✅. |
+
+| 2026-12-24 | **Entrega C / Adenda SAD-17 y cierre de Fase 4** en `feat/phase4-c-router-env-governance` desde `develop` @ `9f5d0de`: spec y matriz actualizadas antes del código (`SAD-17 §4/§11`, `INV-B4`), se sustituye el bloqueo rígido `llm_router_read_timeout_seconds ∈ [8, 10]` por cotas gobernadas (`connect ∈ (0, 30]`, `read ∈ (0, 60]`, `failure_threshold ∈ [1, 20]`, `recovery_seconds ∈ [1, 600]`) con validación de jerarquía `connect < read < min(generación, visión)` y `read <= cola`, más propiedad tipada `effective_router_timeout_seconds` inyectada en `LocalLLMAdapter`. `.env` declara `LLM_ROUTER_*`, `LLM_GENERATION_*`, `LLM_VISION_*` y `LLM_QUEUE_TIMEOUT_SECONDS` conservando la jerarquía efectiva vigente (`1.5/10.0`, `300`, `120/120`, `3/60`) sin secretos; `.env.example` y documentación de entorno (SAD-07 §3, `README.md`) alineados. TDD RED→GREEN→REFACTOR: 18 pruebas nuevas, separación verificada `router_timeout` (`unknown_degraded`, `phase=router`) vs `retrieval_error` (`phase=retrieval`) vs `evidence_absent` (`is_degraded=false`), sin regresión en SAD-16/SAD-18. `maas sync` 18 nodos/122 enlaces, 0 colgantes, 0 aislados. Compuertas: `ruff` ✅, `format` ✅ (161), `mypy` ✅ (75), `pytest` ✅ 472/472 (87.18%), `just gate` ✅. |
 
 ## 3. Hallazgos del levantamiento
 

@@ -4,11 +4,13 @@
 # src/application/use_cases/orchestrate_agent.py
 import logging
 import math
+import threading
 import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import cast
 
 from src.application.dtos.agent_dtos import (
     InboundPayloadDTO,
@@ -18,11 +20,17 @@ from src.application.dtos.agent_dtos import (
 from src.domain.exceptions.core_errors import DomainBaseError, UnsupportedVisionModelError
 from src.domain.models.document import ManualChunk
 from src.domain.models.embedding import EmbeddingVector
+from src.domain.models.router_diagnostics import (
+    CONTRAST_NONE,
+    ROUTER_DEGRADATION_CODES,
+    RouterTurnEvidence,
+)
 from src.domain.models.service_status import LLMServiceStatus
 from src.domain.models.telemetry import LLMCallMetrics, PhaseTimings, TurnTrace
 from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
+from src.domain.ports.router_diagnostics import IRouterEvidenceRecorder, IRouterTelemetryProvider
 from src.domain.ports.vector_repository import IVectorRepository
 from src.domain.ports.vision_readiness import IVisionReadinessProvider
 from src.domain.ports.visual_enrichment_ledger import IVisualCoverageReader
@@ -102,6 +110,10 @@ class OrchestrateAgentUseCase:
         settings: Settings,
         coverage_reader: IVisualCoverageReader | None = None,
         readiness_provider: IVisionReadinessProvider | None = None,
+        router_telemetry_provider: IRouterTelemetryProvider | None = None,
+        router_evidence_recorder: IRouterEvidenceRecorder | None = None,
+        contrast_mode: str = CONTRAST_NONE,
+        contrast_configuration_code: str = "none",
     ) -> None:
         self._llm: ILLMEngine = llm_engine
         self._repo: IVectorRepository = vector_repo
@@ -111,8 +123,78 @@ class OrchestrateAgentUseCase:
             coverage_reader or MetadataVisualCoverageReader()
         )
         self._readiness_provider = readiness_provider
+        self._router_telemetry_provider = router_telemetry_provider
+        self._router_evidence_recorder = router_evidence_recorder
+        self._contrast_mode = contrast_mode
+        self._contrast_configuration_code = contrast_configuration_code
+        self._local = threading.local()
 
     def execute(self, payload: InboundPayloadDTO) -> OutboundResponseDTO:
+        """Run one turn and assemble/record its objective router evidence."""
+        collector: dict[str, object] = {
+            "router_called": False,
+            "router_metrics": None,
+            "decision_produced": False,
+        }
+        previous = getattr(self._local, "router_evidence", None)
+        self._local.router_evidence = collector
+        result: OutboundResponseDTO | None = None
+        evidence: RouterTurnEvidence | None = None
+        try:
+            result = self._execute_impl(payload)
+        finally:
+            self._local.router_evidence = previous
+            provider = self._router_telemetry_provider
+            if result is not None and bool(collector["router_called"]) and provider is not None:
+                evidence = self._assemble_router_evidence(result, collector, provider)
+                logger.info(evidence.format_line())
+                if self._router_evidence_recorder is not None:
+                    self._router_evidence_recorder.record(evidence)
+        assert result is not None
+        return replace(result, router_evidence=evidence) if evidence is not None else result
+
+    def _assemble_router_evidence(
+        self,
+        result: OutboundResponseDTO,
+        collector: dict[str, object],
+        provider: IRouterTelemetryProvider,
+    ) -> RouterTurnEvidence:
+        """Merge passive adapter telemetry with the turn's closed degradation code."""
+        snapshot = provider.router_telemetry_snapshot()
+        latency = snapshot.latency
+        metrics = cast("LLMCallMetrics | None", collector.get("router_metrics"))
+        if metrics is not None:
+            latency = replace(
+                latency,
+                connect_seconds=metrics.connect_seconds or latency.connect_seconds,
+                ttfb_seconds=metrics.ttfb_seconds or latency.ttfb_seconds,
+                transport_seconds=metrics.transport_seconds or latency.transport_seconds,
+                queue_wait_seconds=metrics.queue_wait_seconds or latency.queue_wait_seconds,
+                role_activation_seconds=(
+                    metrics.role_activation_seconds or latency.role_activation_seconds
+                ),
+                total_seconds=max(metrics.total_seconds, latency.total_seconds),
+                payload_bytes=metrics.payload_bytes or latency.payload_bytes,
+            )
+        degradation_code = (
+            result.degradation_code if result.degradation_code in ROUTER_DEGRADATION_CODES else None
+        )
+        return RouterTurnEvidence(
+            turn_id=result.turn_id or uuid.uuid4().hex,
+            tenant_id=str(getattr(self._settings, "tenant_id", "default")),
+            latency=latency,
+            degradation_code=degradation_code,
+            breaker=snapshot.breaker,
+            residency=snapshot.residency,
+            sequential=snapshot.sequential,
+            single_tenant=snapshot.single_tenant,
+            effective_concurrency=snapshot.effective_concurrency,
+            contrast_mode=self._contrast_mode,
+            contrast_configuration_code=self._contrast_configuration_code,
+            decision_produced=bool(collector["decision_produced"]),
+        )
+
+    def _execute_impl(self, payload: InboundPayloadDTO) -> OutboundResponseDTO:
         turn_id = uuid.uuid4().hex
         has_image: bool = payload.image_path is not None
         intent_decision = detect_visual_intent(payload.user_input)
@@ -173,6 +255,11 @@ class OrchestrateAgentUseCase:
             finally:
                 routing_seconds = time.perf_counter() - routing_start
                 router_metrics = self._llm.consume_call_metrics()
+                collector = getattr(self._local, "router_evidence", None)
+                if collector is not None:
+                    collector["router_called"] = True
+                    collector["router_metrics"] = router_metrics
+                    collector["decision_produced"] = not router_degraded
 
             if router_degraded:
                 # Report the transport root cause (timeout, unavailable,

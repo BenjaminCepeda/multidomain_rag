@@ -27,6 +27,15 @@ from src.domain.exceptions.core_errors import (
     VisionReadinessError,
 )
 from src.domain.models.agent import OrchestratorDecision
+from src.domain.models.router_diagnostics import (
+    BREAKER_CLOSED,
+    BREAKER_HALF_OPEN,
+    BREAKER_OPEN,
+    RoleResidencySnapshot,
+    RouterBreakerState,
+    RouterPhaseLatency,
+    RouterTelemetrySnapshot,
+)
 from src.domain.models.service_status import (
     LLMServiceStatus,
     RoleAvailability,
@@ -36,6 +45,7 @@ from src.domain.models.service_status import (
 from src.domain.models.telemetry import LLMCallMetrics
 from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.llm_engine import ILLMEngine
+from src.domain.ports.router_diagnostics import IRouterTelemetryProvider
 from src.domain.ports.vision_readiness import IVisionReadinessProvider
 from src.domain.services.vision_readiness import (
     DEFAULT_VISION_ROLE_ESTIMATED_MB,
@@ -288,6 +298,23 @@ class _CircuitBreaker:
         if self._consecutive_failures >= self._failure_threshold:
             self._open_until = time.monotonic() + self._recovery_seconds
 
+    def snapshot(self) -> RouterBreakerState:
+        """Passive aggregate view without mutating the breaker state."""
+        now = time.monotonic()
+        recovery_active = self._open_until is not None and now < self._open_until
+        if recovery_active:
+            state = BREAKER_OPEN
+        elif self._consecutive_failures >= self._failure_threshold:
+            state = BREAKER_HALF_OPEN
+        else:
+            state = BREAKER_CLOSED
+        return RouterBreakerState(
+            state=state,
+            consecutive_failures=self._consecutive_failures,
+            recovery_active=recovery_active,
+            recovery_seconds=self._recovery_seconds if recovery_active else 0.0,
+        )
+
 
 @dataclass(frozen=True)
 class _PreparedImage:
@@ -324,7 +351,7 @@ class _ImageBudget:
         )
 
 
-class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
+class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider, IRouterTelemetryProvider):
     def __init__(
         self,
         settings: Settings | None = None,
@@ -407,6 +434,9 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
         self._session.mount("https://", adapter)
         self._semaphore = threading.BoundedSemaphore(self._max_concurrency)
         self._local = threading.local()
+        self._last_router_metrics: LLMCallMetrics | None = None
+        self._last_role_status: LLMServiceStatus | None = None
+        self._passive_role_checks = 0
         self._health_ok = False
         self._health_checked_at: float | None = None
         try:
@@ -427,6 +457,33 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
         metrics = cast("LLMCallMetrics | None", getattr(self._local, "metrics", None))
         self._local.metrics = None
         return metrics
+
+    def router_telemetry_snapshot(self) -> RouterTelemetrySnapshot:
+        """Passive, Zero-Log-safe router phase, breaker and role-residency view."""
+        metrics = self._last_router_metrics or self.consume_call_metrics()
+        status = self._last_role_status
+        return RouterTelemetrySnapshot(
+            latency=RouterPhaseLatency(
+                connect_seconds=metrics.connect_seconds if metrics else 0.0,
+                ttfb_seconds=metrics.ttfb_seconds if metrics else 0.0,
+                transport_seconds=metrics.transport_seconds if metrics else 0.0,
+                queue_wait_seconds=metrics.queue_wait_seconds if metrics else 0.0,
+                role_activation_seconds=metrics.role_activation_seconds if metrics else 0.0,
+                total_seconds=metrics.total_seconds if metrics else 0.0,
+                timeout_budget_seconds=self._router_timeout[1],
+                router_prompt_chars=0,
+                payload_bytes=metrics.payload_bytes if metrics else 0,
+            ),
+            breaker=self._router_breaker.snapshot(),
+            residency=RoleResidencySnapshot(
+                text_resident=status.text.available if status else False,
+                vision_resident=status.vision.available if status else False,
+                passive_checks=self._passive_role_checks,
+            ),
+            sequential=True,
+            single_tenant=True,
+            effective_concurrency=self._max_concurrency,
+        )
 
     def _acquire_slot(self) -> float:
         started = time.perf_counter()
@@ -464,6 +521,12 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
 
     def check_role_availability(self) -> LLMServiceStatus:
         """Passive role probe: one GET /models, no inference, no role switch."""
+        status = self._probe_role_status()
+        self._last_role_status = status
+        self._passive_role_checks += 1
+        return status
+
+    def _probe_role_status(self) -> LLMServiceStatus:
         try:
             response = self._session.get(f"{self._endpoint}/models", timeout=3)
         except requests.exceptions.Timeout:
@@ -572,6 +635,9 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
     def get_orchestrator_decision(self, user_input: str, has_image: bool) -> OrchestratorDecision:
         started = time.perf_counter()
         queue_wait = 0.0
+        connect_seconds = 0.0
+        transport_seconds = 0.0
+        transport_started: float | None = None
         status = "ok"
         output_tokens: int | None = None
         payload_bytes = 0
@@ -608,6 +674,8 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
             }
             payload_bytes = len(json.dumps(payload).encode("utf-8"))
             url = f"{self._endpoint}/chat/completions"
+            connect_seconds = max(0.0, time.perf_counter() - started)
+            transport_started = time.perf_counter()
 
             try:
                 response = self._session.post(
@@ -662,16 +730,21 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
         finally:
             if acquired:
                 self._release_slot()
-            self._record_metrics(
-                LLMCallMetrics(
-                    operation="route",
-                    status=status,
-                    total_seconds=time.perf_counter() - started,
-                    queue_wait_seconds=queue_wait,
-                    payload_bytes=payload_bytes,
-                    output_tokens=output_tokens,
-                )
+            transport_seconds = (
+                max(0.0, time.perf_counter() - transport_started) if transport_started else 0.0
             )
+            metrics = LLMCallMetrics(
+                operation="route",
+                status=status,
+                total_seconds=time.perf_counter() - started,
+                connect_seconds=connect_seconds,
+                queue_wait_seconds=queue_wait,
+                transport_seconds=transport_seconds,
+                payload_bytes=payload_bytes,
+                output_tokens=output_tokens,
+            )
+            self._last_router_metrics = metrics
+            self._record_metrics(metrics)
 
     @staticmethod
     def _parse_router_response(response: requests.Response) -> OrchestratorDecision:

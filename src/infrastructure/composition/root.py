@@ -20,6 +20,7 @@ from src.infrastructure.persistence.ingestion_manifest import (
     FileManifestStore,
     ManifestIntegrityVerifier,
 )
+from src.infrastructure.persistence.router_diagnostics import FileRouterEvidenceStore
 
 
 @dataclass
@@ -83,6 +84,7 @@ class CompositionRoot:
             contention_reader=contention,
             readiness_provider=llm,
         )
+        router_evidence_store = FileRouterEvidenceStore(self.settings)
         orchestrate_uc = OrchestrateAgentUseCase(
             llm_engine=llm,
             vector_repo=vector_repo,
@@ -90,6 +92,8 @@ class CompositionRoot:
             settings=self.settings,
             coverage_reader=MetadataVisualCoverageReader(),
             readiness_provider=llm,
+            router_telemetry_provider=llm,
+            router_evidence_recorder=router_evidence_store,
         )
         manage_sources_uc = ManageSourcesUseCase(repository=vector_repo, settings=self.settings)
 

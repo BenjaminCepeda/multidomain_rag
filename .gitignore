@@ -17,6 +17,7 @@ __pycache__/
 .env
 .env.local
 .env.*
+!.env.example
 
 # ==========================================
 # 3. CONFIGURACIÓN DE IDEs & EDITORES

@@ -344,10 +344,7 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
             model_vision = model_vision or settings.llm_model_vision
             explicit_timeout = timeout
             timeout = timeout or settings.llm_timeout_seconds
-            self._router_timeout = (
-                settings.llm_router_connect_timeout_seconds,
-                settings.llm_router_read_timeout_seconds,
-            )
+            self._router_timeout = settings.effective_router_timeout_seconds
             self._generation_connect_timeout = settings.llm_generation_connect_timeout_seconds
             self._generation_read_timeout = (
                 float(explicit_timeout)

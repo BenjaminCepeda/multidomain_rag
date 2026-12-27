@@ -56,9 +56,9 @@ El único punto de construcción del grafo de objetos es `src/infrastructure/com
 | Modelos | `BAAI/bge-m3` en `.cache/models` (caché local observada de varios GB); Faster-Whisper `base` en CPU/`int8`. |
 | Audio | `pydub` invoca el binario `ffmpeg` del sistema para normalizar a 16 kHz mono. |
 | Hardware | `DeviceFactory` prefiere DirectML/OpenVINO/CUDA/ROCM/Azure y cae a CPU. Concurrencia al LLM = 1 para no saturar la estación. |
-| Configuración | `.env` local (git-ignorado) cargado por `pydantic-settings` en `src/infrastructure/config/settings.py`. No hay `.env.example` aún. |
+| Configuración | `.env` local (git-ignorado) cargado por `pydantic-settings` en `src/infrastructure/config/settings.py`. Plantilla no sensible en `.env.example` (variables del enrutador y presupuestos gobernados documentados en `.ai-wiki/spec-phase4-b-qa-routing-resilience.md` §11). |
 
-**Presupuestos vigentes:** 3 imágenes por turno (≤1.5 MB c/u, ≤4 MB de payload), 1600 px de arista larga, 900 chars por fragmento en el prompt, 24 candidatos visuales con similitud ≥0.55, 1 petición LLM concurrente con cola de 30 s.
+**Presupuestos vigentes:** enrutador configurable por `.env` (`LLM_ROUTER_*`, cotas gobernadas `INV-B4` en SAD-17 §11); 3 imágenes por turno (≤1.5 MB c/u, ≤4 MB de payload), 1600 px de arista larga, 900 chars por fragmento en el prompt, 24 candidatos visuales con similitud ≥0.55, 1 petición LLM concurrente con cola de 30 s.
 
 **Plataforma:** desarrollado y verificado en Linux/WSL; el código contempla rutas Windows en varias utilidades.
 
@@ -122,6 +122,7 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Contención adaptativa P1 (Fase 2) | ✅ `INGEST_ADAPTIVE_COOLDOWN_*` (enabled, window, ratio, min_increase_ms, base_ms, max_ms, budget_ms): espera acotada calculada del incremento sobre el promedio móvil de inferencias efectivas por tenant antes de encadenar fallos; no sustituye el aborto global por indisponibilidad sostenida; cuadratura `accounting=square|mismatch` y ventanas acotadas/reanudables alineadas con `INGESTION_BATCH_SIZE_EXTENDED` |
 | Resiliencia, identidad y ventanas P2 (Fase 2) | ✅ Recalibración a 33–45 s (`INGEST_ADAPTIVE_COOLDOWN_RATIO=1.10`, `MIN_INCREASE_MS=3000`, `BASE_MS=8000`, `MAX_MS=20000`, `BUDGET_MS=60000`) con `baseline=insufficient|ready` y `abrupt_engine_drop`; admisión por identidad canónica con envío único y colapso de duplicados antes de inferir; `INGEST_VLM_FORCE_REINGEST` (anulación auditada), `INGEST_DIAGNOSTICS_ENABLED` (opt-in, sin rutas ni secretos) e `INGEST_ARTIFACT_CLEANUP_ENABLED` (higiene de derivados huérfanos); checkpoints atómicos por ventana con cuarentena de degradados |
 
+| Adenda SAD-17 (Entrega C: enrutador configurable) | ✅ `LLM_ROUTER_*`, `LLM_GENERATION_*`, `LLM_VISION_*` y `LLM_QUEUE_TIMEOUT_SECONDS` cargados desde `.env` bajo cotas gobernadas y validadas (`INV-B4`, sin bloqueo rígido `[8, 10]`); inyección en `LocalLLMAdapter` vía `CompositionRoot`; separación intacta entre `router_timeout`, fallo de recuperación y `evidence_absent`; plantilla `.env.example` sin secretos |
 | Estabilización Entrega B (SAD-16/17/18) | ✅ Cierre de ingesta ligado a compromiso durable (`committed|partial|quarantined|aborted`) con purga solo en `committed` y eventos `source=opaque`; consultas `meta`/`availability`/`capabilities` exentas de recuperación con `evidence_state` y causas de enrutador diferenciadas de `evidence_absent`; verificación pasiva de residencia/presupuesto visual (`GET /models`, sin `POST` ni role switch síncrono) con degradación no destructiva `defer`/`controlled_reject`/`traceable_degradation`. Presupuestos y concurrencia efectiva 1 intactos |
 
 La decisión registrada en la línea base inicial fue **documentar la brecha de cobertura sin tocar código, pruebas ni umbrales** (D-01 cerrada posteriormente).

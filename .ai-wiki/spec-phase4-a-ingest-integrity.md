@@ -1,6 +1,6 @@
-# SAD-16 · Entregas A.1 y B.1: integridad de cierre, cuarentena y retención en ingesta
+# SAD-16 · Entregas A.1, B.1 y Adenda D: integridad de cierre, cuarentena y retención en ingesta
 
-Nodo de la orden de estabilización (especificación en Entrega A, implementación TDD en Entrega B, rama `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3a-persistence]] (SAD-12), [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase3-p3c-contention]] (SAD-14) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 marcada **Revertida**).
+Nodo de la orden de estabilización (especificación en Entrega A, implementación TDD en Entrega B, rama `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`). Adenda D (solo especificación, sin código/pruebas/config): cierre de brechas observadas en ingesta de alta densidad, proyección de catálogo/UI y desacoplamiento de evidencia base frente a degradaciones visuales. Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3a-persistence]] (SAD-12), [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase3-p3c-contention]] (SAD-14) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 marcada **Revertida**).
 
 ## 1. Objetivo y diagnóstico sobre la línea base vigente
 
@@ -26,10 +26,14 @@ Se define una **taxonomía cerrada de cierre de ejecución**, derivada exclusiva
 - **INV-A2 (cuarentena coherente):** una ventana cuarentenada no puede reindexarse ni promoverse como evidencia consolidada; su existencia fuerza estado de ejecución `quarantined` y bloquea la limpieza de derivados.
 - **INV-A3 (cuadratura):** el número de unidades confirmadas, fallidas, cuarentenadas y reanudadas debe cuadrar con los registros del manifiesto (`accounting=square`); cualquier descuadre se reporta como degradación de integridad, no como cierre exitoso.
 
+- **INV-A4 (sin falso positivo de éxito / proyección de catálogo):** la respuesta de ingesta, el resumen agregado, la telemetría durable y la proyección de catálogo/UI solo pueden declarar `success`/`completed`/`cargado` cuando `completion_state=committed`, la verificación de integridad es `ok`, `accounting=square` y existe evidencia durable de compromiso efectivo (`sub_batches_committed > 0` y `chunks`/unidades comprometidas > 0 para ejecuciones con material indexable). Una ejecución con `windows_committed=0`, `sub_batches_committed=0`, `embed_s=0.000`, `upsert_s=0.000` y/o `chunks=0` **nunca** se proyecta como éxito: se expone el estado terminal durable real (`quarantined|partial|aborted`) con motivo cerrado y contadores agregados. La UI/capa de presentación consume exclusivamente ese estado terminal durable/DTO; la ausencia de excepciones no controladas no constituye señal de éxito.
+- **INV-A5 (desacoplamiento de evidencia base y escala síncrona):** la consolidación durable de la evidencia textual/base de un documento no puede quedar bloqueada por degradaciones puntuales de enriquecimiento visual (`vlm_output_unparseable`, `vlm_unavailable`, timeouts o cuarentenas visuales). El blast radius de una degradación visual se limita al ítem/ventana/sub-lote visual afectado; los chunks base válidos y sus embeddings/upserts siguen una ruta de compromiso independiente y auditable. En modo síncrono de alta densidad, las fronteras de ventana/sub-lote deben ofrecer oportunidades de compromiso incremental de la evidencia base; el agotamiento/acumulación de degradaciones visuales puede cerrar la ejecución como `partial` o `quarantined` para la cobertura visual, pero solo si el manifiesto distingue con cuadratura qué unidades base quedaron comprometidas y cuáles visuales quedaron pendientes/cuarentenadas. Nunca se promociona cobertura visual no comprometida ni se oculta la pérdida de compromiso base.
+
 ## 3. Contrato de retención de activos derivados
 
 - **Regla de retención:** la limpieza de artefactos derivados está **condicionada al estado de compromiso real** de la ejecución. Solo se autoriza cuando `completion_state=committed`, la verificación de integridad es `ok` y no existe ninguna ventana abierta, parcial o cuarentenada para ese tenant y esa generación.
 - **Prohibición de purga silenciosa:** en estados `partial`, `quarantined` o `aborted`, la limpieza de derivados queda bloqueada. Si se omite por política de retención, debe emitirse un contador agregado (`artifacts_retained`, con motivo cerrado) sin exponer rutas, nombres de archivo ni hashes.
+- **Retención ante no-compromiso observable:** si el cierre durable no confirma unidades comprometidas (por ejemplo `windows_committed=0`, `sub_batches_committed=0`, `chunks=0`) o el estado terminal es `quarantined`/`partial`/`aborted`, todos los derivados y registros permanecen retenidos para auditoría/reentrada; la ausencia de vectores en el almacén no autoriza purga ni proyección de éxito.
 - **Alcance acotado:** toda purga autorizada se limita a derivados ubicados estrictamente dentro del directorio de imágenes derivadas configurado, nunca a originales, nunca mediante enlaces simbólicos y nunca fuera del particionamiento del tenant. La protección se resuelve contra registros comprometidos del manifiesto, no solo contra listas en memoria.
 - **Fallos de limpieza:** un error de borrado no invalida el compromiso durable, pero se contabiliza de forma agregada y no puede interpretarse como pérdida de evidencia confirmada.
 
@@ -92,5 +96,64 @@ Se define una **taxonomía cerrada de cierre de ejecución**, derivada exclusiva
 - Auditoría Zero-Log sobre 71 registros: `forbidden_hits=[]`, `raw_sha256_hits=0`.
 
 Compuertas: `ruff` ✅ · `format` ✅ (160 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (454/454, 87.01%) · `just gate` ✅.
+
+## 11. Adenda D (brecha funcional observada: alta densidad síncrona, catálogo/UI y desacoplamiento base-visual)
+
+Rama de especificación `docs/phase4-d-ingest-router-spec-gaps` desde `develop` @ `77fcecf` (PR #68 mergeado). Cierra brechas observadas en validación funcional real sin cambios de código/pruebas/configuración en este ciclo.
+
+### 11.1 Evidencia operativa (sin supuestos)
+
+| Escenario | Modo | Resultado observado | Lectura contractual |
+|---|---|---|---|
+| 2 PDFs moderados (~2,5 MB y ~2,2 MB, ~30 páginas c/u) | Síncrono, secuencial | Ingesta exitosa; vectores comprometidos; documentos visibles tras recargar UI; consultas respondidas con datos correctos | Compromiso durable y proyección de catálogo coherentes |
+| 1 PDF alta densidad (~4 MB, ~90 páginas, `run_id=244a00b4ddf5`) | Síncrono, secuencial | Sin excepción no controlada; `artifacts_retained=366`, `retention_state=retained_quarantine`; manifiesto `quarantined`; `windows_committed=0`, `sub_batches_committed=0`, `embed_s=0.000`, `upsert_s=0.000`, `chunks=0`; ~48,9 min; degradaciones puntuales `vlm_output_unparseable`, `vlm_unavailable` | **No-compromiso**: no puede proyectarse como éxito ni ocultar la ausencia de compromiso durable |
+
+Contraste: el mismo modo síncrono consolida en volumen moderado; el fallo de alta densidad evidencia efecto de escala/acumulación de degradaciones y aislamiento de ventana que bloqueó el compromiso de evidencia textual/base.
+
+### 11.2 Contrato de proyección de estado (UI/catálogo/API)
+
+- La UI, el catálogo de fuentes y cualquier DTO/resumen de ingesta deben proyectar **solo** el estado terminal durable del manifiesto (`committed|partial|quarantined|aborted`) y sus contadores de compromiso.
+- `success`/documento "cargado"/visible en catálogo requiere `completion_state=committed` + integridad `ok` + cuadratura `square` + unidades comprometidas > 0. Cualquier otro caso se proyecta como no exitoso con estado cerrado y motivo agregado; el documento no aparece como cargado.
+- Prohibido inferir éxito por: ausencia de excepción no controlada, existencia de derivados en disco, extracción/figuras detectadas, o finalización del hilo/progreso.
+- La capa de presentación no captura excepciones para fabricar éxito; consume el resultado tipado del caso de uso y el estado durable. Esto preserva la frontera hexagonal: la decisión es de dominio/aplicación, la presentación solo renderiza.
+
+### 11.3 Desacoplamiento base vs. visual (contrato objetivo)
+
+| Plano | Unidad | Regla de compromiso | Efecto de degradación visual |
+|---|---|---|---|
+| Evidencia base/textual | Chunk textual/base indexable y su vector | Comprometible de forma independiente cuando extracción, embedding y upsert base son válidos; se registra en manifiesto con madurez/estado propio | No se bloquea por fallos VLM de otros ítems; conserva trazabilidad de `chunks`/`sub_batches_committed` base |
+| Enriquecimiento visual | Ítem visual asociado a chunk/activo | Comprometible solo con resultado visual válido o degradación trazable según política; puede quedar `pending|degraded|quarantined` | Aísla solo el ítem/ventana visual; no invalida chunks base ya comprometidos |
+| Catálogo/documento | Agregado de ejecución | Visible como "cargado" solo si hay compromiso base durable; la cobertura visual puede ser `partial/deferred/quarantined` | La UI debe mostrar cobertura visual parcial, no éxito total ni desaparición silenciosa |
+
+**Trade-offs explícitos:**
+- *Consistencia vs. disponibilidad de evidencia:* se prioriza comprometer evidencia base verificable antes que completar enriquecimiento visual; el costo es cobertura visual parcial diferida/cuarentenada.
+- *Atomicidad por ventana vs. progreso:* ventanas/sub-lotes más pequeños aumentan oportunidades de compromiso y reanudación, pero incrementan metadatos/manifiesto; el límite se gobierna por configuración existente de ventana/sub-lote y presupuestos de memoria/cola.
+- *Síncrono alta densidad:* en modo síncrono no se permite que la ruta visual degrade el compromiso base; si el presupuesto visual se agota o se acumulan degradaciones, el carril visual se difiere/cuarentena y el cierre base se evalúa por evidencia base comprometida. El estado final puede ser `partial` (base comprometida, visual incompleto) o `quarantined` (sin base comprometida verificable), pero nunca `committed` falso.
+- *Retención:* cualquier estado no `committed` conserva derivados/manifiesto para auditoría y reentrada (INV-A2/A4).
+
+### 11.4 Condiciones de escalamiento (modo síncrono, alta densidad)
+
+Antes de declarar cierre en documentos de alta densidad (muchas páginas/figuras/ventanas), la ejecución debe cumplir:
+1. **Compromiso incremental acotado:** cada sub-lote base confirmado persiste manifiesto + contadores antes de continuar con la siguiente ventana visual.
+2. **Aislamiento por ventana:** una ventana visual degradada/cuarentenada no revierte sub-lotes base ya comprometidos ni impide evaluar ventanas siguientes para base.
+3. **Presupuesto explícito:** el tiempo/cooldown/cola visual acotado no consume el presupuesto de compromiso base; al agotarse, el resultado visual queda diferido/cuarentenado con razón cerrada.
+4. **Criterio de no-éxito:** `sub_batches_committed==0` o ausencia de unidades base comprometidas => estado no exitoso, aunque existan derivados extraídos.
+5. **Reentrada:** `plan_resume` retoma solo lo no comprometido; no reprocesa base ya comprometida ni borra derivados retenidos.
+
+### 11.5 Anclas previstas para la remediación (próxima iteración TDD, fuera de este ciclo)
+
+| Capa | Ancla prevista | Responsabilidad |
+|---|---|---|
+| Dominio | `src/domain/services/ingest_completion.py`, `src/domain/services/hierarchical_persistence.py` | INV-A4/A5, distinción base vs visual, criterio de éxito por compromiso efectivo |
+| Aplicación | `src/application/use_cases/ingest_manual.py`, `src/application/dtos/ingestion_dtos.py` | Proyección de estado terminal durable, no éxito con cero comprometidos, desacoplamiento de commit base/visual |
+| Presentación | `src/presentation/web_app.py` | Renderizar solo estado durable/DTO; nunca éxito por ausencia de excepción |
+| Pruebas (TDD futuro) | `tests/unit/application/test_ingest_manual_*.py`, `tests/unit/domain/test_ingest_completion.py` | Cero comprometidos => no éxito; visual degradado no bloquea base; alta densidad con cuarentena visual parcial |
+
+### 11.6 Criterios de aceptación (verificación futura)
+
+- Reproducir el escenario de alta densidad: si `sub_batches_committed==0`/`chunks==0`, UI y DTO exponen `quarantined|partial|aborted`, nunca `success`.
+- Con degradaciones visuales puntuales (`vlm_output_unparseable`/`vlm_unavailable`), los chunks base válidos quedan comprometidos y visibles en catálogo; la cobertura visual queda parcial/cuarentenada con contadores.
+- `artifacts_retained` y manifiesto permiten auditar la corrida sin rutas/hashes/contenido.
+- `just gate` verde y suite TDD cubre los invariantes INV-A4/A5.
 
 [[.ai-wiki/00-spec-matrix]]

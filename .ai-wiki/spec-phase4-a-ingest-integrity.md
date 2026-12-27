@@ -157,3 +157,50 @@ Antes de declarar cierre en documentos de alta densidad (muchas páginas/figuras
 - `just gate` verde y suite TDD cubre los invariantes INV-A4/A5.
 
 [[.ai-wiki/00-spec-matrix]]
+
+## 12. Adenda D · Corrección de enfoque (v2) tras validación funcional rechazada
+
+Una primera remediación (`feat/phase4-d-addendum-impl`, sin merge) fue **rechazada por validación funcional real y retirada**; esta sección corrige el enfoque de fondo antes de re-implementar. La lección central: INV-A4 vive en la **proyección de catálogo** (ligada al compromiso BASE durable), no en la completitud integral; y la completitud visual es una **dimensión separada** que jamás debe convertir un compromiso base real en un falso negativo de catálogo.
+
+### 12.1 Diagnóstico del rechazo (auditoría de la implementación retirada)
+
+| # | Defecto de fondo | Síntoma funcional |
+|---|---|---|
+| 1 | Proyección de catálogo ligada a `completion_state=committed` (`decide_projection` v1) | Falso negativo perpetuo: en corridas reales las degradaciones visuales puntuales (`vlm_output_unparseable`) son inevitables => todo documento queda `partial`/`not_loaded` aunque su base esté comprometida y la fuente sea visible tras recargar => incoherencia catálogo↔proyección (INV-A4 se cumplía de forma destructiva) |
+| 2 | Cierre `completed` bloqueado por `visual_degraded>0` + `decide_completion` endurecido (`sub_batches_committed>0` sin el matiz "material indexable") | Run perpetuamente left-open; semántica de completitud de la Entrega B rota sin necesidad |
+| 3 | Coherencia contable de retención rota en el flujo parcial normal | `artifacts_retained=0` en el resumen con cientos de derivados retenidos en disco; solo el path de abort contaba retención |
+| 4 | `decide_base_visual_commit` invocado con el acumulado GLOBAL de degradados contra el tamaño de la VENTANA | `ValueError` no controlado en corridas multi-ventana con degradación masiva |
+
+### 12.2 Contrato v2 corregido
+
+**Proyección de catálogo (INV-A4 v2, decisión pura nueva):** `decide_catalog_projection(integrity_state, accounting, sub_batches_committed, persisted_units, quarantined_windows, aborted)` devuelve `loaded` **si y solo si** hay compromiso BASE durable: integridad `ok`, `accounting=square`, `sub_batches_committed>0` y unidades persistidas > 0. Es **independiente de la completitud visual**: un run `partial` (base comprometida, visual degradado/diferido) proyecta `loaded` con `visual_coverage` en `partial|deferred|quarantined` mostrada explícitamente. `not_loaded` solo con motivo cerrado: `aborted`, `quarantined_without_base`, `no_committed_units`, `integrity_mismatch`, `accounting_mismatch`. Prohibido: éxito/catálogo sin compromiso base; prohibido también el falso negativo de ocultar del catálogo una base comprometida.
+
+**Completitud (INV-A1, sin cambios de la Entrega B):** `decide_completion` conserva su semántica original (la exigencia de `sub_batches_committed>0` NO se traslada a la completitud; la evidencia de compromiso para INV-A4 se evalúa en la proyección). `partial` = base comprometida con unidades visuales no comprometidas (degradadas retenidas o diferidas), run left-open reentrable.
+
+**Aislamiento por ventana (INV-A5 v2):** `decide_base_visual_commit(window_total, degraded_in_window)` opera con conteo **por ventana** (nunca acumulados globales contra una ventana). Los ítems visuales degradados quedan retenidos (no comprometidos) y contables; la base de la ventana compromete incrementalmente por sub-lotes atómicos. Una ventana sin base comprometible se cuarentena sin revertir sub-lotes comprometidos.
+
+**Diferimiento acotado del carril visual (§11.4.3 operacionalizado):** cuando el pacer agota el presupuesto visual (`COOLDOWN_BUDGET_EXHAUSTED`), los ítems visuales **restantes** de la corrida se difieren: se comprometen como unidades base con estado `pending` (carril diferido P3.B, reentrable por `EnrichPendingVisualUseCase`), se detienen las llamadas VLM y la cobertura visual se reporta `deferred` con razón cerrada `visual_budget_exhausted`. El fail-fast P0 ante `vlm_unavailable` sostenido (guard `sustained_vlm_unavailable`) se **preserva** como contrato vigente: indisponibilidad real del servicio no se difiere, se corta de forma controlada tras publicar el estado durable honesto.
+
+**Coherencia contable de retención:** en **todos** los flujos (parcial incluido), los derivados de unidades no comprometidas se contabilizan como `artifacts_retained` con motivo cerrado; los derivados de unidades comprometidas/confirmadas quedan protegidos; la purga solo ocurre en `committed` con protección resuelta contra registros del manifiesto. `requested == persisted + retained(degradados) + deferred_comprometidos + failed` debe cuadrar por sub-lote.
+
+**Presentación:** la UI muestra `Catalogo: cargado|no cargado` (⇔ proyección), `Exito: si|no` (⇔ `loaded`), estado terminal, motivo cerrado, retención, cobertura visual y contadores; nunca infiere éxito por ausencia de excepción; DTO legacy sin campos durables degrada a `unknown`/`no cargado`.
+
+### 12.3 Anclas previstas v2 (remediación TDD)
+
+| Capa | Ancla prevista | Responsabilidad |
+|---|---|---|
+| Dominio | `src/domain/services/ingest_completion.py` | `decide_catalog_projection`, `decide_visual_coverage`, `decide_visual_lane_deescalation` (presupuesto agotado ⇒ defer), `decide_base_visual_commit` por ventana |
+| Aplicación | `src/application/use_cases/ingest_manual.py`, `src/application/dtos/ingestion_dtos.py` | Aislamiento por ventana con conteo local, defer por presupuesto con `visual_state=pending`, retención contable en todos los flujos, DTO aditivo (`projection_state`, `reason_code`, `visual_coverage`, `visual_deferred`, `sub_batches_committed`) |
+| Presentación | `src/presentation/web_app.py` | Render de catálogo/éxito ligado a `loaded` con cobertura visual explícita |
+| Pruebas | `tests/unit/**/test_*addendum_d_v2*.py` + ajustes legacy puntuales de ventanas mixtas | Falso negativo imposible (base comprometida ⇒ loaded), cero base ⇒ no cargado, defer por presupuesto, retención cuadrada, conteo por ventana |
+
+### 12.4 Criterios de aceptación v2 (verificación funcional)
+
+- Alta densidad con degradaciones visuales puntuales: base comprometida (chunks/sub-lotes > 0) ⇒ `completion=partial` + **`catalog=loaded`** + `visual_coverage=partial` + retención cuadrada (`artifacts_retained>0` contado) y coherencia catálogo↔proyección tras recarga.
+- Moderado sano: `committed` + `loaded` + `cleaned_committed` + `complete`.
+- Presupuesto visual agotado: cero llamadas VLM adicionales, restantes comprometidos base como `pending`, `visual_coverage=deferred`, razón `visual_budget_exhausted`, reanudable por P3.B.
+- Sin base comprometida (ventana 100% visual degradada o cero unidades): `not_loaded` con motivo cerrado, catálogo sin la fuente, sin purga, retención contada.
+- `vlm_unavailable` sostenido: fail-fast P0 controlado con estado durable honesto (sin Corpus parcialmente enriquecido).
+- Zero-Log preservado; `just gate` verde; suite TDD cubre los cinco criterios.
+
+[[.ai-wiki/00-spec-matrix]]

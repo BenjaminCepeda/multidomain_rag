@@ -4,12 +4,12 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 ---
 
-## 1. Estado del proyecto (2026-12-26, Adenda D spec-only sobre Fase 4)
+## 1. Estado del proyecto (2026-12-27, remediación Adenda D v2 tras validación funcional rechazada)
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `docs/phase4-d-ingest-router-spec-gaps` (creada desde `develop` @ `77fcecf`, merge PR #68 / Entrega C Adenda SAD-17) |
-| Propósito de la rama | Adenda D (solo especificación): cerrar brechas observadas en ingesta de alta densidad síncrona y gobernanza diagnóstica de agotamiento persistente del enrutador; sin cambios de código/pruebas/config |
+| Rama de trabajo | `feat/phase4-d-addendum-v2-impl` (creada desde `develop` @ `02f3b86` limpio; la rama v1 `feat/phase4-d-addendum-impl` fue retirada tras validación funcional del Arquitecto) |
+| Propósito de la rama | Remediación Adenda D con enfoque corregido v2: proyección de catálogo ligada al compromiso BASE durable (no a la completitud visual), cierre base desbloqueado, diferimiento acotado del carril visual por presupuesto, coherencia contable de retención en todos los flujos y conteo de aislamiento por ventana; SAD-17 con persistencia durable selectiva por turno degradado/contraste |
 | Base de código | `develop` @ `77fcecf` (SAD-16/17/18 implementadas; Adenda C mergeada PR #68) |
 | Wiki | 18 nodos en `.ai-wiki/` (SAD-16/SAD-17 extendidas con Adenda D; SAD-15 **Revertida**); 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
 | Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado tras esta iteración (0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
@@ -23,6 +23,8 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Fecha | Acción | Resultado |
 |---|---|---|
+| 2026-12-27 | **Validación funcional del Arquitecto: implementación Adenda D v1 RECHAZADA y retirada** (rama `feat/phase4-d-addendum-impl` eliminada de local/origin; sin merge a `develop`) | Auditoría de rechazo contra la spec §11.3/§11.4: (1) la proyección de catálogo se ligó a `completion_state=committed`, produciendo **falso negativo** perpetuo en corridas reales (degradaciones visuales puntuales inevitables => `partial`/`not_loaded` pese a base comprometida y fuente visible tras recargar => incoherencia catálogo↔proyección); (2) cierre `completed` bloqueado por `visual_degraded>0` con run perpetuamente left-open y `decide_completion` endurecido sin el matiz "material indexable" de INV-A4; (3) **coherencia contable de retención rota** en flujo parcial normal: `artifacts_retained=0` en el resumen con cientos de derivados retenidos en disco (solo el path de abort contaba); (4) `decide_base_visual_commit` invocado con el acumulado GLOBAL de degradados contra el tamaño de VENTANA => `ValueError` no controlado en multi-ventana con degradación masiva. |
+| 2026-12-27 | **Retoma desde línea base limpia `develop` @ `02f3b86` con enfoque corregido v2** (secuencia obligatoria: spec y matriz primero, luego TDD) | Corrección de fondo: `decide_catalog_projection` ligada exclusivamente a compromiso BASE durable (integridad `ok` + `accounting=square` + `sub_batches_committed>0` + unidades>0), independiente de la completitud visual; `decide_completion` restaurado a semántica Entrega B (INV-A4 vive en la proyección, no en la completitud); diferimiento acotado del carril visual al agotar el presupuesto del pacer (visuales restantes comprometidos base como `pending` reentrables vía P3.B, razón cerrada `visual_budget_exhausted`, sin más llamadas VLM); retención contable cuadrada en todos los flujos (derivados de unidades degradadas retenidas contados con motivo cerrado); aislamiento con conteo por VENTANA; fail-fast P0 ante `vlm_unavailable` sostenido preservado (contrato vigente). |
 | 2026-12-17 | Verificación obligatoria previa: `MEMORY.md` ausente, `.ai-wiki/` vacía, `maas query list` = 0 nodos | Confirmado estado inicial |
 | 2026-12-17 | Confirmación de rama: se estaba en `develop`; creación de `docs/legacy-architecture-baseline` desde `develop` | Gitflow cumplido |
 | 2026-12-17 | Ejecución de las cuatro compuertas antes de cualquier cambio | `ruff`/`format`/`mypy` verdes; `pytest` rojo por `--cov-fail-under=80` (69.35%) |

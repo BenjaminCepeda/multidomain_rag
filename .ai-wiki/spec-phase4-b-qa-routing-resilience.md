@@ -186,3 +186,19 @@ La respuesta al usuario y la telemetría deben mantener esta separación (SAD-17
 - `just gate` verde; Zero-Log y multi-inquilino preservados.
 
 [[.ai-wiki/00-spec-matrix]]
+
+## 13. Adenda D · Precisión v2 (persistencia durable selectiva)
+
+La primera remediación fue retirada con la rama completa; al re-implementar se precisa la política de persistencia del paquete §12.2 para evitar crecimiento durable no gobernado:
+
+- **Grabado durable selectivo:** `FileRouterEvidenceStore` persiste un turno **solo** cuando (a) el turno presenta `degradation_code` de enrutador (paquete diagnóstico del fallo), o (b) el turno corre en modo de contraste explícito (`baseline`/`changed`) para la gobernanza INV-B5. Los turnos sanos sin contraste no escriben registro durable (la traza `ROUTER_EVIDENCE` en log queda como observabilidad pasiva no durable).
+- El resto del contrato §12.2/§12.3 se mantiene sin cambios: captura por fase frente a presupuesto, causa cerrada, disyuntor agregado, residencia pasiva sin conmutación, contexto secuencial monousuario, `classify_router_contrast` que rechaza desplazamientos de timeout (`rejected_timeout_shifted`) y acepta solo recuperación observable de decisión (`decision_recovered`), Zero-Log por construcción y particionamiento estricto por tenant.
+
+| Capa | Ancla prevista v2 |
+|---|---|
+| Dominio | `src/domain/models/router_diagnostics.py`, `src/domain/services/router_evidence_policy.py`, `src/domain/ports/router_diagnostics.py` |
+| Infraestructura | `src/infrastructure/persistence/router_diagnostics.py`, `src/infrastructure/adapters/local_llm_adapter.py`, `src/infrastructure/composition/root.py` |
+| Aplicación | `src/application/use_cases/orchestrate_agent.py`, `src/application/dtos/agent_dtos.py` |
+| Pruebas | `tests/unit/domain/test_router_diagnostics.py`, `tests/unit/infrastructure/test_router_diagnostics_persistence.py`, `tests/unit/infrastructure/test_local_llm_adapter_router_diagnostics.py`, `tests/unit/application/test_orchestrate_agent_router_evidence.py` (turno sano ⇒ sin registro durable; turno degradado/contraste ⇒ persistido) |
+
+[[.ai-wiki/00-spec-matrix]]

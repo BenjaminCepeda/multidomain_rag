@@ -4,18 +4,18 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 ---
 
-## 1. Estado del proyecto (2026-12-24, cierre de Fase 4 / Entrega C)
+## 1. Estado del proyecto (2026-12-26, Adenda D spec-only sobre Fase 4)
 
 | Campo | Valor |
 |---|---|
-| Rama de trabajo | `feat/phase4-c-router-env-governance` (creada desde `develop` @ `9f5d0de`, merge PR #67 con Entrega B) |
-| Propósito de la rama | Entrega C: Adenda SAD-17 (presupuestos/lectura/contención del enrutador configurables por `.env` bajo cotas gobernadas), `.env`/`.env.example` y cierre de Fase 4 |
-| Base de código | `develop` @ `9f5d0de` (Entrega B mergeada PR #67; SAD-16/17/18 implementadas, P3.D revertido) |
-| Wiki | 18 nodos en `.ai-wiki/` (SAD-09…SAD-14, SAD-16…SAD-18 activadas; SAD-15 **Revertida** en [[.ai-wiki/00-spec-matrix]] sin nodo propio); 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
-| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado (18 nodos, 122 enlaces, 0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
-| Compuertas | `ruff` ✅ · `format` ✅ (161 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (472/472, 87.18%) · `just gate` ✅ |
-| Pruebas | 472/472 pasan (18 nuevas en Adenda C: cotas/invariantes `INV-B4`, carga desde entorno, inyección en `LocalLLMAdapter` y separación `router_timeout`/fallo de recuperación/`evidence_absent`); cobertura 87.18% >= 80% |
-| PR | PRs previos mergeados (#53–#67, incl. P2, P2.1, P3.A, P3.B, P3.C, P3.D, su reverso, Entrega A docs-only y Entrega B SAD-16/17/18). PR de esta rama (`feat/phase4-c-router-env-governance`) lo crea/fusiona el Arquitecto; `AGENTS.md` §5 fija plantilla exacta de entrega en Inglés |
+| Rama de trabajo | `docs/phase4-d-ingest-router-spec-gaps` (creada desde `develop` @ `77fcecf`, merge PR #68 / Entrega C Adenda SAD-17) |
+| Propósito de la rama | Adenda D (solo especificación): cerrar brechas observadas en ingesta de alta densidad síncrona y gobernanza diagnóstica de agotamiento persistente del enrutador; sin cambios de código/pruebas/config |
+| Base de código | `develop` @ `77fcecf` (SAD-16/17/18 implementadas; Adenda C mergeada PR #68) |
+| Wiki | 18 nodos en `.ai-wiki/` (SAD-16/SAD-17 extendidas con Adenda D; SAD-15 **Revertida**); 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
+| Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado tras esta iteración (0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
+| Compuertas | `ruff` ✅ · `format` ✅ (161 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (472/472, 87.18%) · `just gate` ✅ (sin cambios de código; verificación de no regresión) |
+| Pruebas | 472/472 pasan, cobertura 87.18% >= 80% (línea base sin cambios; Adenda D es spec-only, remediación TDD diferida) |
+| PR | PRs previos mergeados (#53–#68). PR de esta rama lo crea/fusiona el Arquitecto; `AGENTS.md` §5 fija plantilla exacta de entrega en Inglés |
 
 ---
 
@@ -67,6 +67,8 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | 2026-12-24 | **Entrega C / Adenda SAD-17 y cierre de Fase 4** en `feat/phase4-c-router-env-governance` desde `develop` @ `9f5d0de`: spec y matriz actualizadas antes del código (`SAD-17 §4/§11`, `INV-B4`), se sustituye el bloqueo rígido `llm_router_read_timeout_seconds ∈ [8, 10]` por cotas gobernadas (`connect ∈ (0, 30]`, `read ∈ (0, 60]`, `failure_threshold ∈ [1, 20]`, `recovery_seconds ∈ [1, 600]`) con validación de jerarquía `connect < read < min(generación, visión)` y `read <= cola`, más propiedad tipada `effective_router_timeout_seconds` inyectada en `LocalLLMAdapter`. `.env` declara `LLM_ROUTER_*`, `LLM_GENERATION_*`, `LLM_VISION_*` y `LLM_QUEUE_TIMEOUT_SECONDS` conservando la jerarquía efectiva vigente (`1.5/10.0`, `300`, `120/120`, `3/60`) sin secretos; `.env.example` y documentación de entorno (SAD-07 §3, `README.md`) alineados. TDD RED→GREEN→REFACTOR: 18 pruebas nuevas, separación verificada `router_timeout` (`unknown_degraded`, `phase=router`) vs `retrieval_error` (`phase=retrieval`) vs `evidence_absent` (`is_degraded=false`), sin regresión en SAD-16/SAD-18. `maas sync` 18 nodos/122 enlaces, 0 colgantes, 0 aislados. Compuertas: `ruff` ✅, `format` ✅ (161), `mypy` ✅ (75), `pytest` ✅ 472/472 (87.18%), `just gate` ✅. |
 
+| 2026-12-26 | **Adenda D (spec-only, sin código/pruebas/config)** en `docs/phase4-d-ingest-router-spec-gaps` desde `develop` @ `77fcecf`: se extienden SAD-16 y SAD-17 + matriz/memoria/maas para cerrar brechas observadas en validación funcional. **Ingesta (SAD-16 §11, INV-A4/INV-A5):** contraste síncrono — moderados (~2,5/2,2 MB, ~30 págs) exitosos; alta densidad 4 MB/90 págs (`run_id=244a00b4ddf5`) terminó sin excepción no controlada pero `quarantined`, `windows_committed=0`, `sub_batches_committed=0`, `embed_s=0.000`, `upsert_s=0.000`, `chunks=0`, `artifacts_retained=366`, ~48,9 min, degradaciones `vlm_output_unparseable`/`vlm_unavailable`; vector store vacío y UI reportó éxito (falso positivo). Contrato: prohibido proyectar éxito/catálogo sin compromiso durable y unidades comprometidas > 0; UI consume estado terminal durable; desacoplamiento base vs visual (blast radius por ventana/ítem), compromiso incremental de evidencia base, condiciones de escalamiento síncrono y retención de no-comprometidos. **Router (SAD-17 §12, INV-B5):** `turn_id=fd464a8d97d5453db042dcb1390027fc` (secuencial monousuario, `qwen3-14b` residente, `qwen2.5-vl-7b-instruct` no residente) elevó margen a 20 s y el corte se desplazó a ~20,0 s (`router_timeout`, `degraded=True`, `degraded_phase=router`, `evidence_state=unknown_degraded`, sin candidatos). Contrato: paquete mínimo de evidencia objetiva (latencia por fase/prefill/transporte, breaker, residencia de roles, contraste base/cambio) antes de cualquier ajuste; ajuste que solo desplaza timeout = bloqueo no resuelto, no mejora; separación estricta router agotado / fallo recuperación / `evidence_absent` preservada. Zero-Log y multi-inquilino explícitos. |
+
 ## 3. Hallazgos del levantamiento
 
 1. **Arquitectura real:** hexagonal en gran medida; el dominio no importa otras capas, pero los casos de uso importan `Settings` y `QdrantAdapter` importa el adaptador de embeddings (deuda D-08).
@@ -110,6 +112,8 @@ Registro completo: [[.ai-wiki/spec-adr-observed]].
 | 5 | Centralizar `os.getenv` y reforzar regla de dependencias (D-07/D-08/D-11) | [[.ai-wiki/spec-contracts-schemas]] |
 | 6 | `.env.example`, CI con las cuatro compuertas y fixture mínimo (D-13/D-16/D-17) | [[.ai-wiki/spec-local-environment]] |
 | 7 | Definir alcance de audio (D-09) y dependencias explícitas `fastembed`/`onnxruntime` (D-14/D-15) | [[.ai-wiki/spec-multimodal-flows]] |
+| 8 | **Remediación TDD Adenda D SAD-16 (INV-A4/A5):** eliminar falso positivo de éxito en UI/DTO cuando `sub_batches_committed==0`/`chunks==0`; desacoplar compromiso base de degradaciones visuales en síncrono alta densidad; preservar cuarentena/retención y catálogo coherente | [[.ai-wiki/spec-phase4-a-ingest-integrity]] §11 |
+| 9 | **Remediación/diagnóstico TDD Adenda D SAD-17 (INV-B5):** instrumentar paquete de evidencia objetiva (fase/prefill/transporte/breaker/residencia) y gate de aceptación de cambios de cota; no aceptar incrementos anecdóticos de timeout | [[.ai-wiki/spec-phase4-b-qa-routing-resilience]] §12 |
 
 ---
 

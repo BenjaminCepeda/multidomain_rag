@@ -1,6 +1,6 @@
-# SAD-17 · Entregas A.2, B.2 y C (Adenda): resiliencia de enrutamiento y diagnóstico en consulta (QA)
+# SAD-17 · Entregas A.2, B.2, C y Adenda D: resiliencia de enrutamiento y diagnóstico en consulta (QA)
 
-Nodo de la orden de estabilización (especificación en Entrega A, implementación TDD en Entrega B, rama `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`). Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase4-a-ingest-integrity]] (SAD-16) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 **Revertida**).
+Nodo de la orden de estabilización (especificación en Entrega A, implementación TDD en Entrega B, rama `feat/phase4-stabilization-impl` desde `develop` @ `61b8c50`). Adenda D (solo especificación, sin código/pruebas/config): gobernanza diagnóstica objetiva ante agotamiento persistente del enrutador observado en operación secuencial. Especificaciones ancladas: [[.ai-wiki/spec-contracts-schemas]], [[.ai-wiki/spec-multimodal-flows]], [[.ai-wiki/spec-local-environment]], [[.ai-wiki/spec-phase3-p3b-decoupled-visual]] (SAD-13), [[.ai-wiki/spec-phase4-a-ingest-integrity]] (SAD-16) y [[.ai-wiki/00-spec-matrix]]. Rama `docs/phase4-stabilization-spec` desde `develop` @ `95a28b1` (reverso de P3.D mergeado, PR #65; SAD-15 **Revertida**).
 
 ## 1. Objetivo y diagnóstico sobre la línea base vigente
 
@@ -49,8 +49,8 @@ Los resultados del turno se clasifican en tres planos ortogonales y **mutuamente
 1. **Configurabilidad con cotas gobernadas:** todos los presupuestos y tiempos de lectura/contención del enrutador se cargan desde variables de entorno mediante `Settings` y se inyectan en `LocalLLMAdapter` a través de `CompositionRoot`, sin literales hardcoded en el adaptador cuando hay configuración. Las cotas superiores/inferiores son `llm_router_connect_timeout_seconds ∈ (0, 30]`, `llm_router_read_timeout_seconds ∈ (0, 60]`, `llm_router_failure_threshold ∈ [1, 20]` y `llm_router_recovery_seconds ∈ [1, 600]`. La ventana de clasificación `llm_router_max_tokens ∈ [32, 48]` permanece acotada porque es una cota del sobre JSON, no un timeout.
 2. **INV-B4 (jerarquía gobernada y validada):** `router_connect < router_read`, `router_read < min(effective_generation_read, vision_read)` y `router_read <= queue_timeout`; se preservan además `queue_timeout >= vision_read`, `max_cooldown / 1000 <= queue_timeout` y `cooldown_budget >= max_cooldown`. Cualquier combinación que viole estas cotas se rechaza en la validación de `Settings` antes de construir el grafo de objetos; los errores de validación son mensajes cerrados sin valores sensibles.
 3. **No alterar el perfil validado:** razonamiento, contexto, `enable_thinking=False` y muestreo del modelo de consulta se mantienen intactos; ningún ajuste de timeout compensa un role switch no verificado (ver SAD-18). Los valores por defecto y los de `.env` reproducen la jerarquía operativa vigente (`1.5 s` conexión / `10.0 s` lectura de enrutador, `120.0 s` visión/cola, `300 s` texto efectivo, `3` fallos / `60 s` recuperación de *circuit breaker*).
-4. **Evidencia exigida para proponer cambios:** distribución de latencia del enrutador (p50/p95), tasa de *fail-open* y causa predominante, tasa de `evidence_absent` verificada y correlación con contención de cola, recogida en modo secuencial y sin inferencia real durante la validación.
-5. **Decisión trazable:** cualquier cambio de presupuesto requiere spec registrada en [[.ai-wiki/00-spec-matrix]], bitácora en `MEMORY.md` y validación comparativa antes de fusionarse; los ajustes no pueden hacerse por observación anecdótica de una sola consulta, ni pueden relajar la separación diagnóstica entre agotamiento del enrutador, fallo de recuperación y `evidence_absent` (§3).
+4. **Evidencia exigida para proponer cambios:** distribución de latencia del enrutador (p50/p95/p99), desglose por fase (`connect`, `ttfb`/prefill cuando esté disponible, `transport`, `queue_wait`, `role_activation`, `total`), estado del *circuit breaker*, residencia/rol activo de modelos, tasa de *fail-open* y causa predominante, tasa de `evidence_absent` verificada y correlación con contención de cola, recogida en modo secuencial monousuario y sin inferencia real durante la validación. El paquete mínimo de evidencia es obligatorio antes de aprobar cualquier cambio de cota (ver §12).
+5. **Decisión trazable:** cualquier cambio de presupuesto requiere spec registrada en [[.ai-wiki/00-spec-matrix]], bitácora en `MEMORY.md` y validación comparativa antes de fusionarse; los ajustes no pueden hacerse por observación anecdótica de una sola consulta, ni pueden relajar la separación diagnóstica entre agotamiento del enrutador, fallo de recuperación y `evidence_absent` (§3). Un ajuste que solo desplace el corte temporal (p. ej. subir margen de lectura y observar timeout ≈ nuevo margen) se clasifica como evidencia de bloqueo no resuelto (prefill/transporte/carga/contención), no como mejora.
 
 ## 5. Fronteras hexagonales e ISP
 
@@ -139,5 +139,50 @@ Rama `feat/phase4-c-router-env-governance` desde `develop` @ `9f5d0de`. Cierra l
 - `LocalLLMAdapter` construido desde `Settings` cargadas de `.env` aplica los timeouts y el *circuit breaker* configurados en la petición HTTP real del adaptador (doble de sesión, sin inferencia real).
 - Separación diagnóstica intacta: `router_timeout` → `evidence_state=unknown_degraded`, `degraded_phase=router`, mensaje distinto de `evidence_absent` y de fallo de recuperación (`retrieval_error`/`embedding_error`).
 - Invariantes SAD-16 (cuarentena/retención/reanudación) y SAD-18 (concurrencia 1, verificación pasiva, sin role switch síncrono) sin regresión; Zero-Log y particionamiento multi-inquilino preservados.
+
+## 12. Adenda D (brecha operativa observada: agotamiento persistente del enrutador)
+
+Rama de especificación `docs/phase4-d-ingest-router-spec-gaps` desde `develop` @ `77fcecf` (PR #68 mergeado). Cierra la brecha diagnóstica observada en consulta real sin cambios de código/pruebas/configuración en este ciclo.
+
+### 12.1 Evidencia operativa (sin supuestos)
+
+- Turno: `turn_id=fd464a8d97d5453db042dcb1390027fc`.
+- Contexto: operación monousuario y secuencial; `qwen3-14b` residente en memoria; `qwen2.5-vl-7b-instruct` no residente.
+- Observación: elevar el margen de lectura del enrutador a 20 s solo desplazó el corte a ~20,0 s.
+- Resultado observado: `router_timeout`, `degraded=True`, `degraded_phase=router`, `evidence_state=unknown_degraded`, sin candidatos.
+- Lectura: ampliar el límite de lectura por observación anecdótica no resolvió el bloqueo; el síntoma es consistente con espera de prefill/transporte/carga o contención previa al primer token útil, no con ausencia de evidencia ni con fallo de recuperación documental.
+
+### 12.2 Invariante de gobernanza diagnóstica (INV-B5)
+
+Antes de autorizar cualquier cambio de cotas del enrutador (`connect/read/max_tokens/failure_threshold/recovery_seconds`) se exige un **paquete mínimo de evidencia objetiva**, capturado en modo secuencial monousuario y con Zero-Log:
+
+| Evidencia mínima | Campo/forma esperada (agregado) | Propósito |
+|---|---|---|
+| Latencia por fase | `connect`, `ttfb`/prefill (si disponible), `transport`, `queue_wait`, `role_activation`, `total`, `timeout_budget` | Distinguir conexión, espera pre-respuesta, transporte y agotamiento de presupuesto |
+| Clasificación de causa | `degradation_code` cerrado (`router_timeout`/`router_unavailable`/`router_circuit_open`/`router_http_error`/`router_transport_error`/`router_protocol_error`) | Separar agotamiento de indisponibilidad/fallo de transporte |
+| Estado del disyuntor | estado `closed/open/half-open` agregado, conteo de fallos consecutivos, ventana de recuperación activa | Evitar confundir *circuit open* con timeout primario |
+| Residencia de roles/modelos | estado pasivo por rol (`text/vision`), modelo efectivo configurado, sin nombres/rutas sensibles en logs públicos | Confirmar que no hubo role switch visual inadvertido (ver SAD-18) |
+| Contexto de ejecución | secuencial/monousuario, concurrencia efectiva, tamaño de prompt/clasificación (solo conteos), sin consulta ni payload | Excluir contención por concurrencia no declarada |
+| Resultado de contraste | al menos una corrida base y una con cambio propuesto; delta y criterio de aceptación | Evitar ajuste anecdótico |
+
+**Regla de decisión:** si el timeout observado se desplaza aproximadamente al nuevo margen sin producir decisión útil del enrutador, el cambio se rechaza como "no resolutivo" y se registra como bloqueo de prefill/transporte/carga/contención pendiente de diagnóstico de infraestructura/modelo; no se autoriza un nuevo incremento de margen sin evidencia adicional.
+
+### 12.3 Separación estricta de causas (no regresión)
+
+| Señal | Clasificación | Lo que NO es |
+|---|---|---|
+| `router_timeout` con corte ≈ presupuesto de lectura | Agotamiento del enrutador (presupuesto/latencia de decisión) | No es `evidence_absent` ni fallo de recuperación |
+| `router_unavailable`/`router_transport_error`/`router_http_error` | Indisponibilidad/fallo de transporte del enrutador | No es ausencia documental |
+| `retrieval_error`/`embedding_error` | Fallo de recuperación/embedding | No es timeout de enrutador |
+| Búsqueda ejecutada sin candidatos admisibles | `evidence_absent` | No es degradación de enrutador |
+
+La respuesta al usuario y la telemetría deben mantener esta separación (SAD-17 §3). El *fail-open* puede enrutar a búsqueda, pero el DTO/traza conserva la degradación del enrutador cuando ocurrió.
+
+### 12.4 Criterios de aceptación (verificación futura)
+
+- Un cambio de `llm_router_read_timeout_seconds` solo se acepta con paquete §12.2 completo, comparación base/cambio y mejora observable (no solo desplazamiento del timeout).
+- La traza/log agregado permite distinguir `router_timeout` de `router_circuit_open`, `router_unavailable` y `retrieval_error` sin exponer consulta/prompt/payload.
+- Bajo el escenario observado (modelo texto residente, visión no residente, secuencial), la documentación de operación exige confirmar residencia/rol pasiva y no atribuir el timeout a ausencia de evidencia.
+- `just gate` verde; Zero-Log y multi-inquilino preservados.
 
 [[.ai-wiki/00-spec-matrix]]

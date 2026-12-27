@@ -157,3 +157,28 @@ Antes de declarar cierre en documentos de alta densidad (muchas páginas/figuras
 - `just gate` verde y suite TDD cubre los invariantes INV-A4/A5.
 
 [[.ai-wiki/00-spec-matrix]]
+
+## 12. Cierre de la Adenda D (implementación y verificación)
+
+Rama de remediación `feat/phase4-d-addendum-impl` desde `develop` @ `02f3b86` (Adenda D spec-only mergeada, PR #69, commit `3be352e`). Ciclo TDD Red→Green→Refactor sobre la batería RED registrada antes del código.
+
+**INV-A4 materializada (proyección ligada a compromiso durable):** `decide_projection` (dominio puro) solo devuelve `loaded` cuando `completion_state=committed`, `integrity=ok`, `accounting=square`, `sub_batches_committed>0` y unidades persistidas > 0; cualquier otro caso expone `not_loaded` con motivo cerrado (`partial|quarantined|integrity_mismatch|accounting_mismatch|no_committed_units`). `IngestionResultDTO` se amplía de forma aditiva (`completion_state`, `projection_state`, `reason_code`, `retention_state`, `sub_batches_committed`, `visual_degraded`, `visual_coverage`, `accounting`, `run_id`); `failed_files` transporta únicamente el código cerrado `controlled_exception`. `web_app.run_ingestion` renderiza exclusivamente el estado terminal durable del DTO (`Estado terminal/Proyeccion/Exito/Motivo/Retencion/Cobertura visual`) y nunca infiere éxito por ausencia de excepción; con DTO legacy sin campos durables degrada a `unknown`/`not_loaded`.
+
+**INV-A5 materializada (aislamiento base vs. visual):** `decide_base_visual_commit` (dominio puro) descompone cada ventana en unidades base comprometibles y visuales degradados retenidos; `ingest_manual` compromete incrementalmente la base (`_commit_window` atómico por sub-lote, `sub_batches_committed` contado), retiene los ítems visuales degradados con contadores (`visual_degraded`, `visual_coverage=partial|quarantined`) y cierra como `partial` (o `quarantined` si no queda base comprometible). Una ventana 100% visual degradada se cuarentena sin revertir sub-lotes base ya comprometidos (§11.4). La cuadratura se verifica contra los registros `committed` del manifiesto (`accounting=square|mismatch`).
+
+| Capa | Ancla real | Responsabilidad |
+|---|---|---|
+| Dominio | `src/domain/services/ingest_completion.py` | `decide_projection`, `decide_base_visual_commit`, `PROJECTION_LOADED/NOT_LOADED`, `ACCOUNTING_*`, `VISUAL_COVERAGE_*`, `CompletionEvidence.sub_batches_committed` |
+| Aplicación | `src/application/use_cases/ingest_manual.py`, `src/application/dtos/ingestion_dtos.py` | Commit base incremental aislado de degradaciones visuales, cierre `partial` honesto, retención, DTO aditivo Zero-Log |
+| Presentación | `src/presentation/web_app.py` | Render del estado terminal durable; sin impresión de `failed_files` opacos ni éxito inferido |
+| Pruebas | `tests/unit/domain/test_ingest_completion_addendum_d.py`, `tests/unit/application/test_ingest_manual_addendum_d.py`, `tests/unit/presentation/test_web_app_addendum_d.py` (+ ajustes legacy `test_ingest_completion.py`, `test_ingest_manual_p2.py`, `test_ingest_manual_sad16.py`) | Cero comprometidos ⇒ no éxito; base compromete con visual degradado; UI consume estados terminales; Zero-Log sin nombres/rutas |
+
+**Validación funcional secuencial controlada (alta densidad real vs. moderado; LM Studio inalcanzable en la estación ⇒ degradaciones VLM deterministas `vlm_output_unparseable`/`vlm_unavailable` con extractor PyMuPDF real, manifiesto durable real y embedding/local-store deterministas):**
+- **Alta densidad (~4 MB/~90 págs., identidad determinista `run_id=244a00b4ddf5`, la misma corrida de la brecha):** 492 chunks extraídos, **489 chunks base comprometidos en 2 sub-lotes** (Gap 1: 0 comprometidos con éxito reportado), 3 visuales degradados aislados, `completion_state=partial`, `projection_state=not_loaded`, `reason_code=partial`, `retention_state=retained_uncommitted`, `accounting=square`, `integrity=ok`, manifiesto left-open auditable, 549 derivados retenidos en disco. **Sin éxito falso.**
+- **Moderado (~2,5 MB/~30 págs.) con enriquecimiento sano:** `committed`/`loaded`/`reason=none`, `cleaned_committed`, 95 chunks, manifiesto `completed`, catálogo tras recarga con 1 fuente y 95 puntos = chunks comprometidos.
+- **Variante de cero comprometidos (identidad nueva, VLM `vlm_unavailable` sostenido):** fail-fast del lote controlado tras publicar el estado durable honesto (`completion_state=aborted`, `retention_state=retained_uncommitted`, `sub_batches_committed=0`, `artifacts_retained=142`, manifiesto left-open), 213 derivados retenidos en disco, catálogo sin la fuente, mensaje controlado sin rutas. El DTO/UI nunca recibe éxito.
+- **Auditoría Zero-Log sobre 318 registros:** 0 violaciones (sin nombres de documento, rutas del host, ni contenido). Hallazgo preexistente documentado fuera de la adenda: `qdrant_adapter` emite una vez la ruta del almacén local.
+
+Compuertas: `ruff` ✅ · `format` ✅ (172 archivos) · `mypy` ✅ (79 fuentes) · `pytest` ✅ 515/515 (87.62%) · `just gate` ✅.
+
+[[.ai-wiki/00-spec-matrix]]

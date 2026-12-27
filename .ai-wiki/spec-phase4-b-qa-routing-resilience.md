@@ -186,3 +186,27 @@ La respuesta al usuario y la telemetría deben mantener esta separación (SAD-17
 - `just gate` verde; Zero-Log y multi-inquilino preservados.
 
 [[.ai-wiki/00-spec-matrix]]
+
+## 13. Cierre de la Adenda D (implementación y verificación)
+
+Rama de remediación `feat/phase4-d-addendum-impl` desde `develop` @ `02f3b86` (Adenda D spec-only mergeada, PR #69, commit `3be352e`). Ciclo TDD Red→Green→Refactor.
+
+**Paquete mínimo §12.2 materializado:** `RouterTurnEvidence` (dominio puro, Zero-Log por construcción: solo números, booleanos y códigos cerrados) captura por turno la latencia por fase frente al presupuesto (`connect/ttfb/transport/queue/role_activation/total` vs `timeout_budget_seconds`, `prompt_chars`, `payload_bytes`), el estado agregado del disyuntor (`RouterBreakerState`), la residencia pasiva de roles sin inferencia ni conmutación (`RoleResidencySnapshot`), y el contexto secuencial monousuario (`sequential`, `single_tenant`, `effective_concurrency=1`) con modo de contraste (`none|baseline|changed` + `contrast_configuration_code`). Puertos segregados ISP: `IRouterTelemetryProvider` (snapshot pasivo del adaptador), `IRouterEvidenceRecorder`/`IRouterEvidenceReader` (grabado/lectura por tenant). `FileRouterEvidenceStore` persiste JSONL append-only con `fsync` bajo `processed_files/<tenant>/router_diagnostics/turns.jsonl`, validación de identificador de tenant (sin escape de partición) y descarte de registros corruptos/duplicados por motivo cerrado. `LocalLLMAdapter` publica `_CircuitBreaker.snapshot()` y fases de transporte del router; `OrchestrateAgentUseCase.execute` ensambla y registra el paquete por turno (`ROUTER_EVIDENCE`, `OutboundResponseDTO.router_evidence`) con collector thread-local.
+
+**INV-B5 materializada (gobernanza de contraste):** `classify_router_contrast` compara base/cambio solo con paquetes completos y contexto equivalente; un ajuste que únicamente desplaza el corte al nuevo margen se rechaza como `rejected_timeout_shifted` (`timeout_shifted_to_new_budget`, no resolutivo); la aceptación exige recuperación observable de decisión (`decision_recovered`). La separación §12.3 se preserva sin regresión: `router_timeout` ⇒ `unknown_degraded`/`degraded_phase=router` ≠ `retrieval_error` ≠ `evidence_absent`.
+
+| Capa | Ancla real | Responsabilidad |
+|---|---|---|
+| Dominio | `src/domain/models/router_diagnostics.py`, `src/domain/services/router_evidence_policy.py`, `src/domain/ports/router_diagnostics.py` | VO inmutables Zero-Log, validación de paquete y decisión de contraste, puertos ISP segregados |
+| Infraestructura | `src/infrastructure/persistence/router_diagnostics.py`, `src/infrastructure/adapters/local_llm_adapter.py`, `src/infrastructure/composition/root.py` | JSONL durable por tenant con fsync, snapshot pasivo de fases/disyuntor/residencia, wiring |
+| Aplicación | `src/application/use_cases/orchestrate_agent.py`, `src/application/dtos/agent_dtos.py` | Ensamblado por turno, log `ROUTER_EVIDENCE`, `router_evidence` en el DTO de salida |
+| Pruebas | `tests/unit/domain/test_router_diagnostics.py`, `tests/unit/infrastructure/test_router_diagnostics_persistence.py`, `tests/unit/infrastructure/test_local_llm_adapter_router_diagnostics.py`, `tests/unit/application/test_orchestrate_agent_router_evidence.py` | Paquete completo, cuadratura presupuesto/latencia, persistencia aislada por tenant, contraste rechazado/aceptado, separación de causas |
+
+**Validación funcional controlada (LM Studio inalcanzable ⇒ `LocalLLMAdapter` real contra stub HTTP local con presupuestos comprimidos 300/600 ms y espera de 1,2 s, emulando el desplazamiento observado de Gap 2 a ~20 s sin prefill de minutos):**
+- Base (300 ms): `router_timeout`, `degraded_phase=router`, `evidence_state=unknown_degraded`, paquete con `transport_ms≈303,6` vs `budget_ms=300,0`, disyuntor `closed` con 1 fallo, residencia pasiva `text_resident=true`/`vision_resident=false` (GET `/models`, sin inferencia ni role switch), `sequential=true`, `single_tenant=true`, `decision_produced=false`.
+- Cambio (600 ms): corte desplazado a `transport_ms≈603,8` vs `budget_ms=600,0`.
+- Contraste INV-B5: `rejected_timeout_shifted` (`budget_delta=+300 ms`, `latency_delta≈+300 ms`) ⇒ el incremento de cota queda rechazado como no resolutivo; persistencia durable de ambos eventos en `turns.jsonl` (append+fsync, 2 registros, tenant `default`), DTO con `router_evidence` y traza `ROUTER_EVIDENCE` Zero-Log (sin consulta, prompt, payload ni rutas; marcador confidencial ausente de logs y del JSONL).
+
+Compuertas: `ruff` ✅ · `format` ✅ (172 archivos) · `mypy` ✅ (79 fuentes) · `pytest` ✅ 515/515 (87.62%) · `just gate` ✅.
+
+[[.ai-wiki/00-spec-matrix]]

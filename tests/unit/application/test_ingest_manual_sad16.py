@@ -88,7 +88,7 @@ def test_quarantined_window_retains_derivatives_and_publishes_quarantined(
     source = tmp_path / "a.pdf"
     source.write_bytes(b"a")
     chunks = [_chunk("a.pdf", i, images[i]) for i in range(4)]
-    chunks[0].metadata["vision_path"] = str(derived.resolve())
+    chunks[2].metadata["vision_path"] = str(derived.resolve())
     store = InMemoryManifest()
     uc = _use_case(
         tmp_path,
@@ -103,12 +103,14 @@ def test_quarantined_window_retains_derivatives_and_publishes_quarantined(
 
     assert derived.exists()
     summary = _summaries(caplog)[-1]
-    assert _field(summary, "action") == "quarantined"
-    assert _field(summary, "completion_state") == "quarantined"
-    assert _field(summary, "retention_state") == "retained_quarantine"
+    # SAD-16 Adenda D (INV-A5): degraded visual item is retained while the
+    # valid base units of the window commit; no false success or purge.
+    assert _field(summary, "action") == "partial"
+    assert _field(summary, "completion_state") == "partial"
+    assert _field(summary, "retention_state") == "retained_uncommitted"
     assert int(_field(summary, "artifacts_retained")) >= 1
     assert _field(summary, "artifacts_cleaned") == "0"
-    assert store.closed_with == "quarantined"
+    assert store.closed_with is None
 
 
 def test_committed_run_closes_durably_and_keeps_committed_derivatives(

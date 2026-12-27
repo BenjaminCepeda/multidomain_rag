@@ -72,7 +72,12 @@ def _record(
 
 
 def test_committed_requires_durable_close_and_integrity_ok() -> None:
-    evidence = CompletionEvidence(run_closed=True, integrity_state=INTEGRITY_OK, persisted_units=4)
+    evidence = CompletionEvidence(
+        run_closed=True,
+        integrity_state=INTEGRITY_OK,
+        sub_batches_committed=1,
+        persisted_units=4,
+    )
 
     assert decide_completion(evidence) == COMPLETION_COMMITTED
 
@@ -147,7 +152,9 @@ def test_retention_is_allowed_only_when_committed() -> None:
 
 def test_evidence_from_manifest_counts_committed_window() -> None:
     manifest = IngestionRunManifest(header=_header(), records=(_record(state=COMMIT_COMMITTED),))
-    evidence = evidence_from_manifest(manifest, run_closed=True, persisted_units=1)
+    evidence = evidence_from_manifest(
+        manifest, run_closed=True, sub_batches_committed=1, persisted_units=1
+    )
 
     assert evidence.windows_committed == 1
     assert decide_completion(evidence) == COMPLETION_COMMITTED

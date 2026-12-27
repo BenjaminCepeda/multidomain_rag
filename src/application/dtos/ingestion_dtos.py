@@ -13,11 +13,29 @@ class IngestionRequestDTO:
 
 @dataclass(frozen=True)
 class IngestionResultDTO:
+    """Zero-Log terminal result projected from the durable ingestion manifest.
+
+    ``failed_files`` contains closed reason codes (never paths or document names).
+    Terminal and projection fields are additive; when absent (legacy callers),
+    presentation must treat the outcome as unknown / not loaded.
+    """
+
     documents_processed: int
     chunks_indexed: int
     skipped_duplicates: int
     failed_files: tuple[str, ...]
     duration_seconds: float
+    tenant_id: str | None = None
+    run_id: str | None = None
+    completion_state: str | None = None
+    retention_state: str | None = None
+    integrity_state: str | None = None
+    accounting: str | None = None
+    sub_batches_committed: int | None = None
+    visual_degraded: int | None = None
+    visual_coverage: str | None = None
+    projection_state: str | None = None
+    reason_code: str | None = None
 
 
 @dataclass(frozen=True)

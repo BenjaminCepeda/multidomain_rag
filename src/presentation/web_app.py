@@ -231,18 +231,37 @@ class UserInterfaceApplication:
             yield "Error durante la ingesta: resultado no disponible."
             return
 
+        # SAD-16 Adenda D (INV-A4): presentation only renders the closed
+        # durable state and counters from the DTO; it never infers success from
+        # the absence of an uncaught exception nor prints opaque file details.
+        completion_state = str(getattr(result, "completion_state", None) or "unknown")
+        retention_state = str(getattr(result, "retention_state", None) or "unknown")
+        projection_state = str(getattr(result, "projection_state", None) or "not_loaded")
+        sub_batches_committed = getattr(result, "sub_batches_committed", None)
+        visual_degraded = getattr(result, "visual_degraded", None)
+        visual_coverage = str(getattr(result, "visual_coverage", None) or "unknown")
+        reason_code = str(getattr(result, "reason_code", None) or "unknown")
+        success = completion_state == "committed" and projection_state == "loaded"
+
         lines = [
+            f"Estado terminal: {completion_state}",
+            f"Proyeccion: {projection_state}",
+            f"Exito: {'si' if success else 'no'}",
+            f"Motivo: {reason_code}",
+            f"Retencion: {retention_state}",
+            f"Cobertura visual: {visual_coverage}",
             f"Documentos procesados: {result.documents_processed}",
             f"Fragmentos indexados: {result.chunks_indexed}",
             f"Duplicados omitidos: {result.skipped_duplicates}",
             f"Archivos fallidos: {len(result.failed_files)}",
             f"Tiempo total: {result.duration_seconds:.2f}s",
         ]
-        if result.failed_files:
-            lines.append("")
-            lines.append("Errores por archivo:")
-            for failed in result.failed_files:
-                lines.append(f"- {failed}")
+        if sub_batches_committed is not None:
+            lines.append(f"Sub-lotes comprometidos: {sub_batches_committed}")
+        if visual_degraded is not None:
+            lines.append(f"Items visuales degradados: {visual_degraded}")
+        if not success:
+            lines.append("Documento no cargado en catalogo; derivados retenidos para auditoria.")
         yield "\n".join(lines)
 
     def build_interface(self) -> gr.Blocks:

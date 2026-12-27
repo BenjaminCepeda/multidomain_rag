@@ -162,8 +162,13 @@ def test_abrupt_engine_drop_triggers_bounded_cooldown_and_preserves_global_abort
     assert slept == [0.1]
     assert _field(summary, "degraded") == "1"
     assert _field(summary, "accounting") == "square"
-    assert _field(summary, "windows_quarantined") == "1"
-    assert _field(summary, "windows_committed") == "0"
+    # SAD-16 Adenda D (INV-A5): a single degraded visual item is isolated to
+    # its chunk; the valid base chunks of the window still commit durably.
+    assert _field(summary, "completion_state") == "partial"
+    assert _field(summary, "windows_partial") == "1"
+    assert _field(summary, "windows_quarantined") == "0"
+    assert _field(summary, "windows_committed") == "1"
+    assert _field(summary, "sub_batches_committed") == "1"
 
 
 def test_checkpoint_continuity_on_late_abort_without_degraded_persistence(

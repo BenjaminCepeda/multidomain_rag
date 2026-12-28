@@ -92,3 +92,15 @@ Se define una **taxonomía cerrada de degradación no destructiva**, sin reinten
 Compuertas: `ruff` ✅ · `format` ✅ (160 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (454/454, 87.01%) · `just gate` ✅.
 
 [[.ai-wiki/00-spec-matrix]]
+
+## 10. Adenda E · Invalidación de rol y salud tras purga de fuentes (SAD-16 §13)
+
+El rechazo pasivo de rol visual (`vision_role_unavailable`, `vision_role_timeout`, `vision_memory_budget_exceeded`, `vision_switch_deferred`) y el breaker del enrutador son estado **volátil de proceso** en `LocalLLMAdapter` / `ModelLifecycleManager`. Si la purga de fuentes y el borrado manual de registros de corrida ocurren sin reiniciar el proceso, ese estado puede sobrevivir y condicionar la re-ingesta (hallazgo funcional del Arquitecto: 492 fragmentos base indexados y `visual_budget_exhausted` solo tras reinicio).
+
+`invalidate_runtime_state(tenant_id)` (`IRuntimeStateInvalidator`, [[.ai-wiki/spec-phase4-a-ingest-integrity]] §13.2) reinicia `_router_breaker`, `_health_ok`/`_health_checked_at`, `_active_role`/`_active_model` y los contadores thread-local del hilo actual, invocado por `ManageSourcesUseCase.clear_all()` a través de `CompositionRoot`. **No** equivale a autorizar visión ni a omitir la comprobación pasiva: tras la invalidación, `check_vision_readiness()` vuelve a consultar `GET /models` en frío y `evaluate_vision_readiness` conserva `controlled_reject`/`defer`/`traceable_degradation`, sin `POST` de prueba, sin role switch síncrono y sin reintento ciego.
+
+[[.ai-wiki/00-spec-matrix]] · [[.ai-wiki/spec-phase4-a-ingest-integrity]]
+
+**Cierre Adenda E (TDD + validación real):** `ModelLifecycleManager.reset()` y `LocalLLMAdapter.invalidate_runtime_state(tenant_id)` reinician breaker, caché de salud, rol/modelo activo y contadores thread-local al ejecutar «Eliminar todas», sin tocar timeouts ni forzar visión. Verificado en el mismo proceso con LM Studio real (SAD-16 §13.4): de `breaker=open`/`active_role=vision` a `breaker=closed`/`active_role=null`, seguido de re-ingesta `committed`/`loaded`/`square`; la política `evaluate_vision_readiness` sigue emitiendo `controlled_reject` sin `POST` cuando el rol vision no está residente.
+
+[[.ai-wiki/00-spec-matrix]]

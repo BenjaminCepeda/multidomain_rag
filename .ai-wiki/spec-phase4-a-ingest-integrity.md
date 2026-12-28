@@ -222,3 +222,55 @@ Una primera remediación (`feat/phase4-d-addendum-impl`, sin merge) fue **rechaz
 **Auditoría Zero-Log:** ni rutas, nombres de archivo, números de secretos ni contenido documental en logs, DTOs ni render de UI. Se detectó y corrigió mediante TDD una fuga pre-existente de rutas/URLs en `QdrantAdapter` (`QDRANT_STORAGE | action=connected | mode=local|remote`), cubierta por `test_qdrant_zero_log.py`.
 
 [[.ai-wiki/00-spec-matrix]]
+
+## 13. Adenda E · Invalidación de estado de corrida y adaptadores tras purga/borrado
+
+**Evidencia operativa (validación funcional del Arquitecto en la rama actual):** tras usar «Eliminar todas las fuentes ingestadas» y borrar manualmente archivos/directorios de corrida en disco **sin reiniciar el proceso**, un rechazo previo de rol visual siguió condicionando la re-ingesta; con las mismas acciones **más el reinicio del proceso**, la re-ingesta completó la indexación base de 492 fragmentos con diferimiento acotado (`visual_budget_exhausted`) y cierre `partial` cuadrado. La diferencia observable implica estado en memoria/adaptadores y registros de corrida no invalidados por la purga.
+
+### 13.1 Diagnóstico de acoplamiento (auditado en código)
+
+| # | Estado pegajoso | Mecanismo | Efecto tras purga/borrado sin reinicio |
+|---|---|---|---|
+| 1 | Manifiestos y checkpoints de corrida | `ManageSourcesUseCase.clear_all()` purga vectores, originales e imágenes extraídas, pero **no** `data/processed_files/<tenant>/runs/` | Historial de `run_id` y ventanas previas sobrevive a «Eliminar todas»; reanudación/reconciliación puede apoyarse en corridas ya borradas |
+| 2 | Índice en memoria de contención | `FileContentionDiagnostics._loaded` y `_memory` (`FileContentionDiagnostics._ensure_loaded` no detecta la desaparición de `contention.jsonl`) | El presupuesto/cooldown agotado y los contadores de la corrida anterior se arrastran a la nueva (`cooldown_budget_exhausted`), aun tras borrado manual del archivo |
+| 3 | Caché visual y referencia de latencia en la ingesta | `IngestManualUseCase._visual_cache` (`InMemoryVisualEnrichmentCache`) y `_reference_inference_ms` viven por instancia, no por corrida | Posible reutilización de representaciones de documentos purgados y referencias de latencia obsoletas; sin invalidación explícita |
+| 4 | Estado volátil del adaptador LLM y ciclo de vida de rol | `LocalLLMAdapter._router_breaker`, `_health_ok`/`_health_checked_at`, `_lifecycle._active_role/_active_model` y contadores thread-local `_local` | Un rechazo previo de rol visual o un breaker abierto sigue condicionando la siguiente corrida hasta vencimiento de cota o reinicio del proceso |
+
+### 13.2 Contrato objetivo (ISP / hexagonal)
+
+- **Puerto segregado** `src/domain/ports/source_purge_invalidation.py`: `ITenantRunStatePurger.purge_tenant_runs(tenant_id)` (estado durable de corrida por tenant) e `IRuntimeStateInvalidator.invalidate_runtime_state(tenant_id)` (estado volátil en memoria). Dominio puro; sin transporte, filesystem ni inferencia.
+- **`ManageSourcesUseCase.clear_all()`** orquesta, tras el purge vectorial y de artefactos y solo si ese purge succeedió, la invalidación de todos los purgers/invalidators inyectados, aislando cada componente (`try/except` por componente, `error_type` cerrado en log, sin abortar la cascada). La firma permanece retrocompatible (coordinadores opcionales).
+- **`FileManifestStore.purge_tenant_runs(tenant_id)`**: borra exclusivamente `data/processed_files/<tenant>/runs/` con `validate_identifier`, sin tocar otros tenants.
+- **`FileContentionDiagnostics.purge_tenant_runs(tenant_id)`** e **`InMemoryContentionMetrics.invalidate(tenant_id)`**: borra `diagnostics/` del tenant, limpia su índice en memoria y descarta `tenant_id` de `_loaded`; además `_ensure_loaded` detecta la desaparición externa del archivo y reinicia el índice del tenant (borrado manual sin reinicio).
+- **`InMemoryVisualEnrichmentCache.invalidate(tenant_id)`** y **`IngestManualUseCase.invalidate_runtime_state(tenant_id)`**: descarta únicamente entradas del tenant y `_reference_inference_ms`.
+- **`LocalLLMAdapter.invalidate_runtime_state(tenant_id)`** y **`ModelLifecycleManager.reset()`**: reinician breaker, caché de salud y rol/modelo activo bajo lock; limpian contadores thread-local del hilo actual. **No** alteran timeouts, endpoint ni modelos configurados, **no** fuerzan disponibilidad del rol visual y **no** ejecutan inferencia de prueba ni reintentos ciegos: la política pasiva `evaluate_vision_readiness` (SAD-18) y el rechazo legítimo del servidor permanecen intactos y trazables.
+- **`CompositionRoot`** conecta `manifest_store`, `contention`, `ingest_uc` y `llm` al caso de uso de purga.
+
+### 13.3 Invariantes, Zero-Log y criterios de aceptación TDD
+
+- Aislamiento estricto por tenant en todo estado durable y caché; `run_id`/`tenant_id` validados, sin path traversal. Estado de proceso único (breaker/lifecycle del adaptador LLM) se documenta como global a la estación local, no multi-inquilino concurrente.
+- Logs `PURGE_INVALIDATION` con `action`, `component`, `status`, `tenant_id` y `error_type` únicamente: sin rutas, hashes crudos, nombres de archivo, *prompts*, *payloads* ni contenido documental.
+- **RED→GREEN→Refactor:** (a) `clear_all()` purga runs/diagnostics e invalida caché/lifecycle/breaker/salud; (b) fallo aislado de un invalidator no aborta la cascada ni oculta el fallo en log; (c) borrado externo de `contention.jsonl` sin reinicio reinicia el índice y no arrastra presupuesto agotado; (d) caché visual y referencia de latencia no sobreviven a purga del tenant; (e) el rechazo legítimo de rol visual sigue siendo trazable tras invalidación (sin POST, sin falso positivo de residencia).
+- Compuertas: `just gate` y `pytest` con cobertura ≥80%, `maas sync`/`check` y `MEMORY.md` sincronizados en la misma iteración.
+
+[[.ai-wiki/00-spec-matrix]] · [[.ai-wiki/spec-phase4-c-visual-role-lifecycle]] · [[.ai-wiki/spec-contracts-schemas]]
+
+### 13.4 Cierre TDD y validación funcional real (sin reinicio de proceso)
+
+**Anclas efectivas (bidireccionales):** `src/domain/ports/source_purge_invalidation.py` (`ITenantRunStatePurger`, `IRuntimeStateInvalidator`), `src/application/use_cases/manage_sources.py` (orquestación aislada + endurecimiento Zero-Log de `SOURCE_DELETE`/`PHYSICAL_CLEAR_ALL`/`EXTRACTED_IMAGES_PURGE`, que registraban nombres de fuente/archivo), `src/infrastructure/persistence/ingestion_manifest.py` (`purge_tenant_runs`), `src/infrastructure/persistence/contention_diagnostics.py` (`purge_tenant_runs` + detección de borrado externo en `_ensure_loaded`), `src/domain/services/visual_contention.py` (`invalidate`), `src/domain/services/visual_enrichment_cache.py` (`invalidate`), `src/application/use_cases/ingest_manual.py` (`invalidate_runtime_state`), `src/infrastructure/adapters/local_llm_adapter.py` (`invalidate_runtime_state`, `_CircuitBreaker.reset`), `src/infrastructure/adapters/model_lifecycle.py` (`reset`), `src/infrastructure/composition/root.py` (wiring).
+
+**Pruebas RED→GREEN→Refactor:** `tests/unit/application/test_manage_sources_purge_invalidation.py`, `tests/unit/infrastructure/test_contention_diagnostics_purge.py`, `tests/unit/domain/test_purge_invalidation_state.py`, `tests/unit/infrastructure/test_local_llm_adapter_purge_invalidation.py`, `tests/unit/application/test_ingest_manual_purge_invalidation.py` (11 casos nuevos).
+
+**Validación funcional real (LM Studio, arnés aislado `/tmp/opencode/validation_v2/purge`, mismo proceso, sin reinicio):**
+
+| Fase | Observación |
+|---|---|
+| A · estado contaminado | `breaker=open`, `active_role=vision`, `contention=budget_exhausted`, manifiesto de corrida previa presente, caché visual y referencia de latencia pobladas |
+| B · «Eliminar todas» en el mismo proceso | `breaker=closed`, `active_role=null`, caché de salud invalidada, `contention=nominal`, manifiesto y `runs/` eliminados, caché visual y referencias en 0; `PURGE_INVALIDATION | components=4 | failures=0` |
+| C · re-ingesta en el mismo proceso | `committed`, `projection_state=loaded`, `accounting=square`, `integrity_state=ok`, `retention_state=cleaned_committed`, `sub_batches_committed=1`, `chunks_indexed=4`, `visual_coverage=complete` |
+
+**Auditoría Zero-Log:** nombre de documento marcado, `run_id` de corrida previa, rutas, endpoints y nombres de modelo ausentes de `purge_validation.log`. El rechazo pasivo legítimo de rol visual (`evaluate_vision_readiness`) permanece intacto: tras invalidación se re-evalúa con `GET /models` en frío, sin `POST` de prueba ni reintento ciego.
+
+Compuertas: `just gate` ✅ · `pytest` 529/529 (87.71%) · `maas sync`/`check` ✅ (0 colgantes, 0 aislados; ciclos bidireccionales por diseño).
+
+[[.ai-wiki/00-spec-matrix]] · [[.ai-wiki/spec-phase4-c-visual-role-lifecycle]] · [[.ai-wiki/spec-contracts-schemas]]

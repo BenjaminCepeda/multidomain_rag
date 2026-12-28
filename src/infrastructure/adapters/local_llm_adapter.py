@@ -45,7 +45,9 @@ from src.domain.models.telemetry import LLMCallMetrics
 from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.llm_engine import ILLMEngine
 from src.domain.ports.router_diagnostics import IRouterTelemetryProvider
+from src.domain.ports.source_purge_invalidation import IRuntimeStateInvalidator
 from src.domain.ports.vision_readiness import IVisionReadinessProvider
+from src.domain.services.hierarchical_persistence import validate_identifier
 from src.domain.services.vision_readiness import (
     DEFAULT_VISION_ROLE_ESTIMATED_MB,
     VisionReadiness,
@@ -297,6 +299,11 @@ class _CircuitBreaker:
         if self._consecutive_failures >= self._failure_threshold:
             self._open_until = time.monotonic() + self._recovery_seconds
 
+    def reset(self) -> None:
+        """Clear failure count and recovery window after an external purge."""
+        self._consecutive_failures = 0
+        self._open_until = None
+
     def snapshot(self) -> RouterBreakerState:
         """Expose closed, Zero-Log breaker state without leaking request details."""
         now = time.monotonic()
@@ -344,7 +351,9 @@ class _ImageBudget:
         )
 
 
-class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider, IRouterTelemetryProvider):
+class LocalLLMAdapter(
+    ILLMEngine, IVisionReadinessProvider, IRouterTelemetryProvider, IRuntimeStateInvalidator
+):
     def __init__(
         self,
         settings: Settings | None = None,
@@ -440,6 +449,31 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider, IRouterTelemetryProv
             logger.warning("LLM hardware detection skipped: error_type=%s", type(exc).__name__)
 
     # --- Observability -------------------------------------------------
+    def invalidate_runtime_state(self, tenant_id: str) -> None:
+        """Reset volatile adapter/role state without forcing vision or inference (SAD-18 §10)."""
+        validate_identifier(tenant_id, field="tenant_id")
+        self._router_breaker.reset()
+        self._health_ok = False
+        self._health_checked_at = None
+        lifecycle = getattr(self, "_lifecycle", None)
+        if lifecycle is not None:
+            lifecycle.reset()
+        for attr in (
+            "metrics",
+            "router_latency",
+            "text_resident",
+            "vision_resident",
+            "passive_checks",
+            "role_switches",
+        ):
+            if hasattr(self._local, attr):
+                delattr(self._local, attr)
+        logger.info(
+            "PURGE_INVALIDATION | action=invalidate_runtime_state "
+            "| component=local_llm_adapter | status=ok | tenant_id=%s",
+            tenant_id,
+        )
+
     def _record_metrics(self, metrics: LLMCallMetrics) -> None:
         self._local.metrics = metrics
 

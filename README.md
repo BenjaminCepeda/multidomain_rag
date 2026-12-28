@@ -108,8 +108,8 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Ítem | Estado |
 |---|---|
 | Compuertas `ruff`, `ruff format`, `mypy --strict` | ✅ En verde |
-| Pruebas | ✅ 518/518 casos pasan (unitarias + integración/E2E D-10 + SAD-16/17/18 + Adenda D v2) |
-| Cobertura | ✅ **87.61%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
+| Pruebas | ✅ 529/529 casos pasan (unitarias + integración/E2E D-10 + SAD-16/17/18 + Adenda D v2 + Adenda E) |
+| Cobertura | ✅ **87.71%** frente a umbral **80%** (D-01 cerrada en `feat/test-coverage-80`) |
 | Pruebas de integración | ✅ E2E D-10 con dobles deterministas (sin Qdrant/LM Studio reales) |
 | CI | ❌ No hay workflows `.github/`; las compuertas se ejecutan localmente |
 | Políticas de ingesta / checkpointing | ❌ Declaradas en la SAD objetivo y en `Settings`, pero no implementadas |
@@ -126,6 +126,7 @@ También disponible `just gate` (lint + tipado) y `just test`.
 | Estabilización Entrega B (SAD-16/17/18) | ✅ Cierre de ingesta ligado a compromiso durable (`committed|partial|quarantined|aborted`) con purga solo en `committed` y eventos `source=opaque`; consultas `meta`/`availability`/`capabilities` exentas de recuperación con `evidence_state` y causas de enrutador diferenciadas de `evidence_absent`; verificación pasiva de residencia/presupuesto visual (`GET /models`, sin `POST` ni role switch síncrono) con degradación no destructiva `defer`/`controlled_reject`/`traceable_degradation`. Presupuestos y concurrencia efectiva 1 intactos |
 
 | Adenda D v2 (SAD-16/17: proyección de catálogo y evidencia de enrutador) | ✅ Resultado de ingesta muestra `Estado terminal`, `Catalogo: cargado|no cargado`, `Exito: si|no`, `Motivo`, `Retencion`, `Cuadratura`, `Sub-lotes comprometidos`, `Cobertura visual`, `Items visuales degradados` y `Items visuales diferidos`; el catálogo depende del compromiso BASE durable, no de la completitud visual. Turnos de enrutador degradados o en contraste explícito (`ROUTER_CONTRAST_MODE=baseline|changed`, `ROUTER_CONTRAST_CONFIGURATION_CODE`) emiten `ROUTER_EVIDENCE` Zero-Log y persisten JSONL por tenant en `data/router_evidence/`; los turnos sanos sin contraste no escriben registro durable. `QDRANT_STORAGE` y el resto de trazas omiten rutas/URLs |
+| Adenda E (SAD-16/18: purga e invalidación) | ✅ «Eliminar todas las fuentes ingestadas» purga vectores, originales, imágenes extraídas, manifiestos/checkpoints y diagnósticos del inquilino, e invalida caché visual, referencias de latencia, contención, breaker de enrutador, caché de salud y rol activo sin reiniciar el proceso (`PURGE_INVALIDATION` Zero-Log, fallos aislados por componente). El borrado manual de registros de corrida se detecta sin reinicio; el rechazo pasivo de rol visual sigue siendo trazable y no fuerza inferencia |
 
 La decisión registrada en la línea base inicial fue **documentar la brecha de cobertura sin tocar código, pruebas ni umbrales** (D-01 cerrada posteriormente).
 

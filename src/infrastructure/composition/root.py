@@ -1,5 +1,6 @@
 # Spec anchor: [[spec-legacy-baseline]] · [[spec-local-environment]]
 # Spec anchor: [[spec-phase4-b-qa-routing-resilience]] §13
+# Spec anchor: [[spec-phase4-a-ingest-integrity]] §13 (Adenda E)
 # src/infrastructure/composition/root.py
 from dataclasses import dataclass
 
@@ -8,6 +9,7 @@ from src.application.use_cases.ingest_manual import IngestManualUseCase
 from src.application.use_cases.manage_sources import ManageSourcesUseCase
 from src.application.use_cases.orchestrate_agent import OrchestrateAgentUseCase
 from src.domain.ports.embedding_service import IEmbeddingService
+from src.domain.ports.source_purge_invalidation import ITenantRunStatePurger
 from src.domain.services.visual_coverage import MetadataVisualCoverageReader
 from src.infrastructure.adapters.embedding_adapter import SentenceTransformerEmbeddingAdapter
 from src.infrastructure.adapters.local_llm_adapter import LocalLLMAdapter
@@ -97,7 +99,15 @@ class CompositionRoot:
             contrast_mode=self.settings.router_contrast_mode,
             contrast_configuration_code=self.settings.router_contrast_configuration_code,
         )
-        manage_sources_uc = ManageSourcesUseCase(repository=vector_repo, settings=self.settings)
+        run_state_purgers: list[ITenantRunStatePurger] = [manifest_store]
+        if contention is not None:
+            run_state_purgers.append(contention)
+        manage_sources_uc = ManageSourcesUseCase(
+            repository=vector_repo,
+            settings=self.settings,
+            run_state_purgers=tuple(run_state_purgers),
+            runtime_invalidators=(ingest_uc, llm),
+        )
 
         return ApplicationContext(
             settings=self.settings,

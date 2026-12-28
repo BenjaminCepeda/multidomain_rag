@@ -13,6 +13,7 @@ import contextlib
 import json
 import logging
 import os
+import shutil
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -24,6 +25,7 @@ from src.domain.ports.ingestion_manifest import (
     IManifestIntegrityVerifier,
     IManifestLifecycle,
 )
+from src.domain.ports.source_purge_invalidation import ITenantRunStatePurger
 from src.domain.services.hierarchical_persistence import (
     RUN_TERMINAL_STATES,
     IngestionRunManifest,
@@ -74,7 +76,7 @@ def _append_durably(path: Path, payload: bytes) -> None:
         os.close(descriptor)
 
 
-class FileManifestStore(IManifestLifecycle):
+class FileManifestStore(IManifestLifecycle, ITenantRunStatePurger):
     """File-backed hierarchical manifest under ``data_root/processed_files_path``."""
 
     def __init__(self, settings: Settings) -> None:
@@ -85,6 +87,19 @@ class FileManifestStore(IManifestLifecycle):
         validate_identifier(tenant_id, field="tenant_id")
         validate_identifier(run_id, field="run_id")
         return self._root / tenant_id / "runs" / run_id
+
+    def purge_tenant_runs(self, tenant_id: str) -> None:
+        """Delete only this tenant's durable run manifests and checkpoints (Adenda E)."""
+        validate_identifier(tenant_id, field="tenant_id")
+        runs_dir = self._root / tenant_id / "runs"
+        with self._lock:
+            if runs_dir.is_dir():
+                shutil.rmtree(runs_dir)
+        logger.info(
+            "PURGE_INVALIDATION | action=purge_tenant_runs | component=manifest_store "
+            "| status=ok | tenant_id=%s",
+            tenant_id,
+        )
 
     def events_path(self, tenant_id: str, run_id: str) -> Path:
         """Durable append-only event log for one run."""

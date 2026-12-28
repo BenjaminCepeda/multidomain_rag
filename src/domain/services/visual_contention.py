@@ -78,3 +78,9 @@ class InMemoryContentionMetrics(IVisualLatencyRecorder, IContentionStateReader):
     def events(self, tenant_id: str) -> tuple[ContentionEvent, ...]:
         with self._lock:
             return tuple(self._by_tenant.get(tenant_id, ()))
+
+    def invalidate(self, tenant_id: str) -> None:
+        """Discard all in-memory contention events for ``tenant_id``."""
+        validate_identifier(tenant_id, field="tenant_id")
+        with self._lock:
+            self._by_tenant.pop(tenant_id, None)

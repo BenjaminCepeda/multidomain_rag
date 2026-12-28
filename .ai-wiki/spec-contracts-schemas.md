@@ -261,3 +261,14 @@ Servicios puros de dominio, sin transporte, archivos, MaaS ni infraestructura; p
 Fronteras: precedencia canónica de activo analítico (`vision_path` → `vision_paths` → `image_path` → `image_paths`, miniaturas excluidas) y longitud/calidad de derivados sin cambios; cualquier experimento de compresión queda fuera de esta especificación.
 
 **Adenda P2.1 (hotfix quirúrgico, sin cambio de contrato de puertos):** `INGEST_CONFIG` distingue `configured`, `effective`, `max_workers` y `source=vlm_serial_guard|settings.ingest_max_workers` (el guardrail de 1 worker VLM nunca se atribuye a `.env`). `LLMCallMetrics` añade `role_activation_seconds` y `transport_seconds` con default `0.0` (compatibles); el resumen agrega `queue_ms`/`role_ms`/`transport_ms`/`checkpoint_ms`. `VISUAL_ENRICHMENT_CHECKPOINT` publica `requested` para hacer visible una persistencia parcial. `windows_committed` y `checkpoints` avanzan juntos solo por ventana limpia consolidada: ante aborto, la ventana activa y posteriores no se persisten y los checkpoints previos permanecen. Timeouts: visión `120 s`, cola `120 s`, texto/generación `300 s` (legado) con `effective_generation_read_timeout_seconds` (el presupuesto dedicado explícito gana; si no, el global legado).
+
+### 10.13 Puertos segregados de invalidación tras purga (Adenda E, SAD-16 §13)
+
+`src/domain/ports/source_purge_invalidation.py` define dos contratos ABC separados por responsabilidad (ISP), sin dependencias de infraestructura:
+
+- `ITenantRunStatePurger.purge_tenant_runs(tenant_id) -> None`: elimina el estado durable de corridas/ventanas y diagnósticos del tenant indicado; implementado por `FileManifestStore` y `FileContentionDiagnostics`.
+- `IRuntimeStateInvalidator.invalidate_runtime_state(tenant_id) -> None`: descarta estado en memoria de la corrida anterior (caché visual, referencias de latencia, breaker, caché de salud, rol/modelo activo); implementado por `IngestManualUseCase` y `LocalLLMAdapter`.
+
+`ManageSourcesUseCase.clear_all()` acepta ambos como coordinadores opcionales y aplica cada invalidación de forma aislada y Zero-Log tras completar el purge vectorial/físico. La invalidación no altera políticas de degradación ni autoriza inferencia de prueba.
+
+[[.ai-wiki/00-spec-matrix]] · [[.ai-wiki/spec-phase4-a-ingest-integrity]] · [[.ai-wiki/spec-phase4-c-visual-role-lifecycle]]

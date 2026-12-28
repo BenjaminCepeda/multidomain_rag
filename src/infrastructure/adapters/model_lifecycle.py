@@ -92,3 +92,9 @@ class ModelLifecycleManager:
             finally:
                 # Keep last active role/model for next switch decision.
                 pass
+
+    def reset(self) -> None:
+        """Clear active role/model after an external purge (SAD-18 §10)."""
+        with self._lock:
+            self._active_role = None
+            self._active_model = None

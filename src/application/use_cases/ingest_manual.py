@@ -30,6 +30,7 @@ from src.domain.ports.ingestion_manifest import (
     IManifestLifecycle,
 )
 from src.domain.ports.llm_engine import ILLMEngine
+from src.domain.ports.source_purge_invalidation import IRuntimeStateInvalidator
 from src.domain.ports.vector_repository import IVectorRepository
 from src.domain.ports.visual_enrichment_cache import (
     IVisualEnrichmentCache,
@@ -62,6 +63,7 @@ from src.domain.services.hierarchical_persistence import (
     build_run_id,
     compute_source_digest,
     plan_resume,
+    validate_identifier,
     verify_manifest,
 )
 from src.domain.services.ingest_completion import (
@@ -138,7 +140,7 @@ class CommitOutcome:
     sub_batches_quarantined: int = 0
 
 
-class IngestManualUseCase:
+class IngestManualUseCase(IRuntimeStateInvalidator):
     """Use case responsible for processing and indexing technical manuals."""
 
     def __init__(
@@ -178,6 +180,20 @@ class IngestManualUseCase:
             else InMemoryVisualEnrichmentCache()
             if self._settings.visual_enrichment_cache_enabled
             else None
+        )
+
+    def invalidate_runtime_state(self, tenant_id: str) -> None:
+        """Discard cached visual representations and latency baselines after purge."""
+        validate_identifier(tenant_id, field="tenant_id")
+        if self._visual_cache is not None:
+            invalidate = getattr(self._visual_cache, "invalidate", None)
+            if callable(invalidate):
+                invalidate(tenant_id)
+        self._reference_inference_ms.clear()
+        logger.info(
+            "PURGE_INVALIDATION | action=invalidate_runtime_state "
+            "| component=ingest_manual | status=ok | tenant_id=%s",
+            tenant_id,
         )
 
     def _worker_plan(self) -> tuple[int, int, str]:

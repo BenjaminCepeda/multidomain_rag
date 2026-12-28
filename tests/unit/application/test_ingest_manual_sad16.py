@@ -77,9 +77,10 @@ def test_abort_retains_derivatives_and_publishes_aborted_completion(
     assert store.closed_with is None
 
 
-def test_quarantined_window_retains_derivatives_and_publishes_quarantined(
+def test_isolated_degraded_visual_retains_derivatives_and_publishes_partial(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """SAD-16 §12: base/visual isolation replaces whole-window quarantine."""
     images_dir = tmp_path / "data" / "extracted_images"
     images_dir.mkdir(parents=True)
     derived = images_dir / "doc_p1_i0_v1.png"
@@ -88,7 +89,7 @@ def test_quarantined_window_retains_derivatives_and_publishes_quarantined(
     source = tmp_path / "a.pdf"
     source.write_bytes(b"a")
     chunks = [_chunk("a.pdf", i, images[i]) for i in range(4)]
-    chunks[0].metadata["vision_path"] = str(derived.resolve())
+    chunks[2].metadata["vision_path"] = str(derived.resolve())
     store = InMemoryManifest()
     uc = _use_case(
         tmp_path,
@@ -103,12 +104,14 @@ def test_quarantined_window_retains_derivatives_and_publishes_quarantined(
 
     assert derived.exists()
     summary = _summaries(caplog)[-1]
-    assert _field(summary, "action") == "quarantined"
-    assert _field(summary, "completion_state") == "quarantined"
-    assert _field(summary, "retention_state") == "retained_quarantine"
+    assert _field(summary, "action") == "partial"
+    assert _field(summary, "completion_state") == "partial"
+    assert _field(summary, "retention_state") == "retained_uncommitted"
+    assert _field(summary, "catalog") == "loaded"
+    assert _field(summary, "visual_coverage") == "partial"
     assert int(_field(summary, "artifacts_retained")) >= 1
     assert _field(summary, "artifacts_cleaned") == "0"
-    assert store.closed_with == "quarantined"
+    assert store.closed_with is None
 
 
 def test_committed_run_closes_durably_and_keeps_committed_derivatives(

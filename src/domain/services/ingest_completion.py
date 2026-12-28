@@ -44,6 +44,135 @@ RETENTION_STATES = frozenset(
     }
 )
 
+# Spec anchor: [[spec-phase4-a-ingest-integrity]] §12 (Adenda D v2)
+PROJECTION_LOADED = "loaded"
+PROJECTION_NOT_LOADED = "not_loaded"
+PROJECTION_STATES = frozenset({PROJECTION_LOADED, PROJECTION_NOT_LOADED})
+PROJECTION_REASON_ORDER = (
+    "none",
+    "aborted",
+    "quarantined_without_base",
+    "no_committed_units",
+    "integrity_mismatch",
+    "accounting_mismatch",
+)
+ACCOUNTING_SQUARE = "square"
+ACCOUNTING_MISMATCH = "mismatch"
+ACCOUNTING_STATES = frozenset({ACCOUNTING_SQUARE, ACCOUNTING_MISMATCH})
+
+VISUAL_COVERAGE_COMPLETE = "complete"
+VISUAL_COVERAGE_PARTIAL = "partial"
+VISUAL_COVERAGE_DEFERRED = "deferred"
+VISUAL_COVERAGE_QUARANTINED = "quarantined"
+VISUAL_COVERAGE_STATES = frozenset(
+    {
+        VISUAL_COVERAGE_COMPLETE,
+        VISUAL_COVERAGE_PARTIAL,
+        VISUAL_COVERAGE_DEFERRED,
+        VISUAL_COVERAGE_QUARANTINED,
+    }
+)
+VISUAL_DEFER_REASON_NONE = "none"
+VISUAL_DEFER_REASON_BUDGET_EXHAUSTED = "visual_budget_exhausted"
+
+
+@dataclass(frozen=True, slots=True)
+class CatalogProjection:
+    """Durable catalog visibility decision, bound exclusively to BASE commitment."""
+
+    projection_state: str
+    reason_code: str = PROJECTION_REASON_ORDER[0]
+
+    def __post_init__(self) -> None:
+        if self.projection_state not in PROJECTION_STATES:
+            raise ValueError("unknown projection state")
+        if self.reason_code not in PROJECTION_REASON_ORDER:
+            raise ValueError("unknown projection reason")
+
+
+@dataclass(frozen=True, slots=True)
+class BaseVisualCommitPlan:
+    """Window-local decision isolating degraded visual units from the base lane."""
+
+    commit_base: bool
+    base_chunk_count: int
+    visual_quarantine_count: int
+
+    def __post_init__(self) -> None:
+        if min(self.base_chunk_count, self.visual_quarantine_count) < 0:
+            raise ValueError("negative window counts")
+
+
+def decide_catalog_projection(
+    integrity_state: str,
+    accounting: str,
+    sub_batches_committed: int,
+    persisted_units: int,
+    quarantined_windows: int = 0,
+    aborted: bool = False,
+) -> CatalogProjection:
+    """Decide catalog visibility from durable BASE commitment only (INV-A4 v2).
+
+    Visual incompleteness is a separate dimension (``visual_coverage``) and must
+    never turn a durably committed base into a false catalog negative. Equally,
+    no catalog is ever projected without integrity, square accounting and at
+    least one committed sub-batch with persisted units.
+    """
+    if accounting not in ACCOUNTING_STATES:
+        raise ValueError("unknown accounting state")
+    if min(sub_batches_committed, persisted_units, quarantined_windows) < 0:
+        raise ValueError("projection counts must be >= 0")
+    if aborted:
+        return CatalogProjection(PROJECTION_NOT_LOADED, "aborted")
+    if integrity_state != INTEGRITY_OK:
+        return CatalogProjection(PROJECTION_NOT_LOADED, "integrity_mismatch")
+    if accounting != ACCOUNTING_SQUARE:
+        return CatalogProjection(PROJECTION_NOT_LOADED, "accounting_mismatch")
+    if sub_batches_committed <= 0 or persisted_units <= 0:
+        if quarantined_windows > 0:
+            return CatalogProjection(PROJECTION_NOT_LOADED, "quarantined_without_base")
+        return CatalogProjection(PROJECTION_NOT_LOADED, "no_committed_units")
+    return CatalogProjection(PROJECTION_LOADED, "none")
+
+
+def decide_visual_coverage(
+    *,
+    visual_units: int,
+    degraded_retained: int,
+    deferred_pending: int,
+    quarantined_units: int,
+) -> str:
+    """Return the closed visual-coverage dimension of a run."""
+    counts = (visual_units, degraded_retained, deferred_pending, quarantined_units)
+    if min(counts) < 0 or max(counts[1:]) > visual_units:
+        raise ValueError("invalid visual coverage counts")
+    if quarantined_units > 0:
+        return VISUAL_COVERAGE_QUARANTINED
+    if deferred_pending > 0:
+        return VISUAL_COVERAGE_DEFERRED
+    if degraded_retained > 0:
+        return VISUAL_COVERAGE_PARTIAL
+    return VISUAL_COVERAGE_COMPLETE
+
+
+def decide_visual_lane_deescalation(*, cooldown_budget_exhausted: bool) -> tuple[bool, str]:
+    """Defer the visual lane only when the pacer's budget is exhausted (§11.4.3)."""
+    if cooldown_budget_exhausted:
+        return True, VISUAL_DEFER_REASON_BUDGET_EXHAUSTED
+    return False, VISUAL_DEFER_REASON_NONE
+
+
+def decide_base_visual_commit(window_total: int, degraded_in_window: int) -> BaseVisualCommitPlan:
+    """Decide base commitment using strictly window-local counts (INV-A5 v2)."""
+    if window_total < 0 or degraded_in_window < 0 or degraded_in_window > window_total:
+        raise ValueError("degraded count must be within window bounds")
+    base = window_total - degraded_in_window
+    return BaseVisualCommitPlan(
+        commit_base=base > 0,
+        base_chunk_count=base,
+        visual_quarantine_count=degraded_in_window,
+    )
+
 
 @dataclass(frozen=True, slots=True)
 class CompletionEvidence:

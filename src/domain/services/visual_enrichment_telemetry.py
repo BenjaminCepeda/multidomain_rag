@@ -64,10 +64,22 @@ class VisualEnrichmentMetrics:
     artifacts_cleaned: int = 0
     artifacts_retained: int = 0
     artifact_cleanup_failures: int = 0
+    visual_deferred: int = 0
+    action: str = ""
     retention_reasons: Counter[str] = field(default_factory=Counter)
     skipped: Counter[str] = field(default_factory=Counter)
     degrade_reasons: Counter[str] = field(default_factory=Counter)
     cooldown_reasons: Counter[str] = field(default_factory=Counter)
+
+    @property
+    def accounting_state(self) -> str:
+        """Return ``square`` only if every eligible chunk is accounted for."""
+        accounted = self.reused + self.inferred + self.degraded + self.eligible_omitted
+        aborted_pending = max(0, self.eligible - accounted) if self.action == "aborted" else 0
+        unaccounted = abs(self.eligible - (accounted + aborted_pending)) + abs(
+            self.chunks - (self.eligible + self.omitted - self.eligible_omitted)
+        )
+        return "square" if unaccounted == 0 else "mismatch"
 
     def render(
         self,
@@ -82,6 +94,9 @@ class VisualEnrichmentMetrics:
         completion_state: str | None = None,
         retention_state: str = "none",
         windows_open: int = 0,
+        catalog: str = "unknown",
+        reason_code: str = "none",
+        visual_coverage: str = "complete",
     ) -> str:
         effective_action = (
             ("completed" if completion_state == COMPLETION_COMMITTED else completion_state)
@@ -96,16 +111,19 @@ class VisualEnrichmentMetrics:
             self.inference_ms / self.inferred if self.inferred else reference_inference_ms
         )
         reuse_saved_ms = self.reused * mean_inference_ms
+        self.action = action
+        accounting = self.accounting_state
         accounted = self.reused + self.inferred + self.degraded + self.eligible_omitted
         aborted_pending = max(0, self.eligible - accounted) if action == "aborted" else 0
         unaccounted = float(
             abs(self.eligible - (accounted + aborted_pending))
             + abs(self.chunks - (self.eligible + self.omitted - self.eligible_omitted))
         )
-        accounting = "square" if unaccounted == 0 else "mismatch"
         return (
             f"VISUAL_ENRICHMENT_SUMMARY | action={effective_action} | "
             f"completion_state={effective_completion} | retention_state={retention_state} | "
+            f"catalog={catalog} | reason_code={reason_code} | "
+            f"visual_coverage={visual_coverage} | visual_deferred={self.visual_deferred} | "
             f"artifacts_retained={self.artifacts_retained} | "
             f"retention_reasons={_render_counts(self.retention_reasons)} | "
             f"windows_open={windows_open} | chunks={self.chunks} | "
@@ -244,6 +262,11 @@ class VisualEnrichmentTelemetry:
         with self._lock:
             self._metrics(tenant_id).artifact_cleanup_failures += 1
 
+    def record_visual_deferred(self, tenant_id: str, count: int) -> None:
+        """Account for visual units deferred into the base lane (SAD-16 v2)."""
+        with self._lock:
+            self._metrics(tenant_id).visual_deferred += count
+
     def record_artifacts_retained(self, tenant_id: str, count: int, reason_code: str) -> None:
         """Account for derived artifacts deliberately retained on uncommitted runs."""
         with self._lock:
@@ -329,6 +352,9 @@ class VisualEnrichmentTelemetry:
         completion_state: str | None = None,
         retention_state: str = "none",
         windows_open: int = 0,
+        catalog: str = "unknown",
+        reason_code: str = "none",
+        visual_coverage: str = "complete",
     ) -> str:
         with self._lock:
             metrics = self._metrics(tenant_id)
@@ -343,7 +369,14 @@ class VisualEnrichmentTelemetry:
                 completion_state=completion_state,
                 retention_state=retention_state,
                 windows_open=windows_open,
+                catalog=catalog,
+                reason_code=reason_code,
+                visual_coverage=visual_coverage,
             )
+
+    def accounting_state(self, tenant_id: str) -> str:
+        with self._lock:
+            return self._metrics(tenant_id).accounting_state
 
     def effective_inference_ms(self, tenant_id: str) -> float | None:
         """Mean effective VLM inference latency for this tenant, if any occurred."""

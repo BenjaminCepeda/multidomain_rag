@@ -30,6 +30,7 @@ from src.domain.ports.ingestion_manifest import (
     IManifestLifecycle,
 )
 from src.domain.ports.llm_engine import ILLMEngine
+from src.domain.ports.source_purge_invalidation import IRuntimeStateInvalidator
 from src.domain.ports.vector_repository import IVectorRepository
 from src.domain.ports.visual_enrichment_cache import (
     IVisualEnrichmentCache,
@@ -62,14 +63,22 @@ from src.domain.services.hierarchical_persistence import (
     build_run_id,
     compute_source_digest,
     plan_resume,
+    validate_identifier,
     verify_manifest,
 )
 from src.domain.services.ingest_completion import (
+    ACCOUNTING_SQUARE,
     RETENTION_CLEANED,
     RETENTION_CLEANUP_FAILED,
+    VISUAL_COVERAGE_COMPLETE,
+    CatalogProjection,
     CompletionEvidence,
+    decide_base_visual_commit,
+    decide_catalog_projection,
     decide_completion,
     decide_retention,
+    decide_visual_coverage,
+    decide_visual_lane_deescalation,
     evidence_from_manifest,
 )
 from src.domain.services.visual_coverage import with_visual_state
@@ -111,6 +120,7 @@ class FileProcessingOutcome:
     chunk_count: int
     images_count: int
     degraded_count: int
+    deferred_count: int
     resumed_units: int
     extraction_seconds: float
     enrichment_seconds: float
@@ -130,7 +140,7 @@ class CommitOutcome:
     sub_batches_quarantined: int = 0
 
 
-class IngestManualUseCase:
+class IngestManualUseCase(IRuntimeStateInvalidator):
     """Use case responsible for processing and indexing technical manuals."""
 
     def __init__(
@@ -170,6 +180,20 @@ class IngestManualUseCase:
             else InMemoryVisualEnrichmentCache()
             if self._settings.visual_enrichment_cache_enabled
             else None
+        )
+
+    def invalidate_runtime_state(self, tenant_id: str) -> None:
+        """Discard cached visual representations and latency baselines after purge."""
+        validate_identifier(tenant_id, field="tenant_id")
+        if self._visual_cache is not None:
+            invalidate = getattr(self._visual_cache, "invalidate", None)
+            if callable(invalidate):
+                invalidate(tenant_id)
+        self._reference_inference_ms.clear()
+        logger.info(
+            "PURGE_INVALIDATION | action=invalidate_runtime_state "
+            "| component=ingest_manual | status=ok | tenant_id=%s",
+            tenant_id,
         )
 
     def _worker_plan(self) -> tuple[int, int, str]:
@@ -506,7 +530,7 @@ class IngestManualUseCase:
         pacer: VisualEnrichmentPacer | None,
         admission: VisualEnrichmentAdmission,
         window_representations: dict[VisualEnrichmentCacheKey, dict[str, object]],
-    ) -> tuple[list[ManualChunk], int, dict[str, str]]:
+    ) -> tuple[list[ManualChunk], int, int, dict[str, str]]:
         """Enrich eligible visual chunks with identity admission, reuse and containment.
 
         Canonical duplicates collapse before any VLM call. Cache reuse and collapsed
@@ -533,14 +557,17 @@ class IngestManualUseCase:
                     maturity[chunk_id] = MATURITY_DEFERRED
                 else:
                     deferred_chunks.append(with_visual_state(chunk, VISUAL_STATE_NOT_APPLICABLE))
-            return deferred_chunks, 0, maturity
+            return deferred_chunks, 0, 0, maturity
         if self._llm_engine is None or not self._settings.ingest_vlm_enrichment_enabled:
-            return chunks, 0, maturity
+            return chunks, 0, 0, maturity
 
         enriched: list[ManualChunk] = []
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
         force_reingest = bool(getattr(self._settings, "ingest_vlm_force_reingest", False))
         degraded_count = 0
+        deferred_count = 0
+        defer_visual_lane = False
+        defer_reason = "none"
 
         for chunk in chunks:
             plan = plan_visual_enrichment(chunk)
@@ -568,6 +595,16 @@ class IngestManualUseCase:
             if not os.path.isfile(asset_path):
                 telemetry.record_eligible_skip(tenant_id, VisualSkipReason.ASSET_MISSING.value)
                 enriched.append(chunk)
+                continue
+
+            if defer_visual_lane:
+                # Base lane stays available: commit this visual unit as pending
+                # for the reentrant P3.B lane, with zero further VLM calls.
+                maturity[str(chunk.chunk_id)] = MATURITY_DEFERRED
+                deferred_count += 1
+                telemetry.record_eligible_skip(tenant_id, defer_reason)
+                telemetry.record_visual_deferred(tenant_id, 1)
+                enriched.append(with_visual_state(chunk, VISUAL_STATE_PENDING))
                 continue
 
             guard.check_before_inference(tenant_id)
@@ -643,6 +680,9 @@ class IngestManualUseCase:
                     cooldown_reason, cooldown_ms = pacer.acquire(tenant_id)
                     if cooldown_reason == COOLDOWN_BUDGET_EXHAUSTED:
                         telemetry.record_cooldown_budget_exhausted(tenant_id)
+                        defer_visual_lane, defer_reason = decide_visual_lane_deescalation(
+                            cooldown_budget_exhausted=True
+                        )
                     elif cooldown_reason is not None and cooldown_ms > 0:
                         telemetry.record_cooldown(tenant_id, cooldown_reason, cooldown_ms)
                         logger.info(
@@ -743,7 +783,7 @@ class IngestManualUseCase:
                 )
                 enriched.append(chunk)
 
-        return enriched, degraded_count, maturity
+        return enriched, degraded_count, deferred_count, maturity
 
     def _process_file(
         self,
@@ -772,7 +812,7 @@ class IngestManualUseCase:
             # committed derivatives stay referenced by the vector store.
             window_all_chunks.extend(chunks)
             enrichment_started = time.perf_counter()
-            chunks, window_degraded, maturity = self._enrich_visual_chunks(
+            chunks, window_degraded, window_deferred, maturity = self._enrich_visual_chunks(
                 chunks,
                 guard=guard,
                 telemetry=telemetry,
@@ -796,6 +836,7 @@ class IngestManualUseCase:
                 chunk_count=len(chunks),
                 images_count=images_count,
                 degraded_count=window_degraded,
+                deferred_count=window_deferred,
                 resumed_units=resumed_units,
                 extraction_seconds=extraction_seconds,
                 enrichment_seconds=enrichment_seconds,
@@ -869,6 +910,15 @@ class IngestManualUseCase:
         sub_batches_failed = 0
         sub_batches_quarantined = 0
         windows_quarantined_count = 0
+        visual_degraded_total = 0
+        visual_deferred_total = 0
+        quarantined_visual_units = 0
+        completion_state = "partial"
+        retention_state = "none"
+        integrity_state = INTEGRITY_OK
+        accounting = ACCOUNTING_SQUARE
+        visual_coverage = VISUAL_COVERAGE_COMPLETE
+        projection: CatalogProjection = decide_catalog_projection(integrity_state, accounting, 0, 0)
         embedded_chars = 0
         lock = Lock()
         tenant_id = str(getattr(self._settings, "tenant_id", "default"))
@@ -1085,6 +1135,7 @@ class IngestManualUseCase:
                     window_workers = min(self._effective_max_workers(), len(window_paths))
                     window_chunks = []
                     window_degraded = 0
+                    window_deferred = 0
                     window_maturity: dict[str, str] = {}
                     window_representations: dict[VisualEnrichmentCacheKey, dict[str, object]] = {}
                     window_all_chunks: list[ManualChunk] = []
@@ -1114,6 +1165,7 @@ class IngestManualUseCase:
                                     all_chunks.extend(outcome.chunks)
                                     total_images += outcome.images_count
                                     window_degraded += outcome.degraded_count
+                                    window_deferred += outcome.deferred_count
                                     extract_base_seconds += outcome.extraction_seconds
                                     enrich_seconds += outcome.enrichment_seconds
                                     resumed_units += outcome.resumed_units
@@ -1144,17 +1196,36 @@ class IngestManualUseCase:
                             window_degraded,
                         )
 
-                    # Quarantine any window with a degraded outcome: never consolidate
-                    # partial or degraded enrichment, while preserving earlier checkpoints.
-                    if window_degraded > 0:
+                    visual_degraded_total += window_degraded
+                    visual_deferred_total += window_deferred
+                    degraded_chunks = [
+                        c
+                        for c in window_chunks
+                        if window_maturity.get(str(c.chunk_id)) == MATURITY_DEGRADED
+                    ]
+                    base_chunks = [
+                        c
+                        for c in window_chunks
+                        if window_maturity.get(str(c.chunk_id)) != MATURITY_DEGRADED
+                    ]
+                    # Window-local isolation (INV-A5 v2): never compare a global
+                    # degraded count against a single window. Degraded visual units
+                    # are retained; the base lane commits atomic sub-batches.
+                    window_plan = decide_base_visual_commit(
+                        len(window_chunks), len(degraded_chunks)
+                    )
+                    quarantined_chunks.extend(degraded_chunks)
+                    if not window_plan.commit_base:
                         telemetry.record_window_quarantined(tenant_id)
                         windows_quarantined_count += 1
-                        quarantined_chunks.extend(window_chunks)
+                        quarantined_visual_units += sum(1 for c in window_chunks if c.is_visual)
                         continue
+                    if degraded_chunks:
+                        telemetry.record_window_partial(tenant_id)
 
-                    confirmed_chunks.extend(window_chunks)
+                    confirmed_chunks.extend(base_chunks)
                     commit, manifest = self._commit_window(
-                        window_chunks,
+                        base_chunks,
                         window_maturity,
                         telemetry,
                         tenant_id,
@@ -1171,7 +1242,7 @@ class IngestManualUseCase:
                     sub_batches_committed += commit.sub_batches_committed
                     sub_batches_failed += commit.sub_batches_failed
                     sub_batches_quarantined += commit.sub_batches_quarantined
-                    embedded_chars += sum(len(c.embedding_input) for c in window_chunks)
+                    embedded_chars += sum(len(c.embedding_input) for c in base_chunks)
                     if progress_callback:
                         progress_callback(
                             min(((window_index + 1) / windows) * 0.99, 0.99),
@@ -1204,6 +1275,21 @@ class IngestManualUseCase:
                     protected=self._protected_chunks(manifest, confirmed_chunks, all_chunks),
                     reason_code=abort_retention,
                 )
+                abort_accounting = telemetry.accounting_state(tenant_id)
+                abort_projection = decide_catalog_projection(
+                    abort_integrity,
+                    abort_accounting,
+                    sub_batches_committed,
+                    indexed_chunks,
+                    quarantined_windows=windows_quarantined_count,
+                    aborted=True,
+                )
+                abort_coverage = decide_visual_coverage(
+                    visual_units=sum(1 for c in all_chunks if c.is_visual),
+                    degraded_retained=visual_degraded_total,
+                    deferred_pending=visual_deferred_total,
+                    quarantined_units=0,
+                )
                 summary_started = time.perf_counter()
                 logger.info(
                     telemetry.render_summary(
@@ -1218,6 +1304,9 @@ class IngestManualUseCase:
                         completion_state=abort_state,
                         retention_state=abort_retention,
                         windows_open=abort_evidence.windows_open,
+                        catalog=abort_projection.projection_state,
+                        reason_code=abort_projection.reason_code,
+                        visual_coverage=abort_coverage,
                     )
                 )
                 telemetry_seconds += time.perf_counter() - summary_started
@@ -1235,8 +1324,8 @@ class IngestManualUseCase:
                 integrity_state != INTEGRITY_OK
                 or sub_batches_quarantined > 0
                 or windows_quarantined_count > 0
-                or bool(quarantined_chunks)
             )
+            visual_incomplete = visual_degraded_total > 0 or visual_deferred_total > 0
             run_closed = False
             if manifest is not None and self._manifest_store is not None:
                 if has_quarantine:
@@ -1247,7 +1336,7 @@ class IngestManualUseCase:
                             "INGEST_MANIFEST | action=close_failed | error_type=%s",
                             type(exc).__name__,
                         )
-                elif sub_batches_failed == 0:
+                elif sub_batches_failed == 0 and not visual_incomplete:
                     try:
                         self._manifest_store.close_run(tenant_id, run_id, RUN_COMPLETED)
                         run_closed = True
@@ -1258,8 +1347,9 @@ class IngestManualUseCase:
                         )
                 else:
                     logger.info(
-                        "INGEST_MANIFEST | action=left_open | reason=uncommitted_units "
+                        "INGEST_MANIFEST | action=left_open | reason=%s "
                         "| failed=%d | quarantined=%d",
+                        "visual_incomplete" if visual_incomplete else "uncommitted_units",
                         sub_batches_failed,
                         sub_batches_quarantined,
                     )
@@ -1276,6 +1366,21 @@ class IngestManualUseCase:
             )
             completion_state = decide_completion(evidence)
             retention_state = decide_retention(completion_state, cleanup_enabled=cleanup_enabled)
+            visual_chunks_count = sum(1 for c in all_chunks if c.is_visual)
+            accounting = telemetry.accounting_state(tenant_id)
+            projection = decide_catalog_projection(
+                integrity_state,
+                accounting,
+                sub_batches_committed,
+                indexed_chunks,
+                quarantined_windows=windows_quarantined_count,
+            )
+            visual_coverage = decide_visual_coverage(
+                visual_units=visual_chunks_count,
+                degraded_retained=visual_degraded_total,
+                deferred_pending=visual_deferred_total,
+                quarantined_units=quarantined_visual_units,
+            )
             protected = self._protected_chunks(manifest, confirmed_chunks, all_chunks)
             if retention_state == RETENTION_CLEANED and not self._cleanup_artifacts(
                 tenant_id, all_chunks, telemetry, protected=protected
@@ -1284,7 +1389,7 @@ class IngestManualUseCase:
             if retention_state != RETENTION_CLEANED:
                 self._retain_artifacts(
                     tenant_id,
-                    all_chunks,
+                    all_chunks + quarantined_chunks,
                     telemetry,
                     protected=protected,
                     reason_code=retention_state,
@@ -1303,6 +1408,9 @@ class IngestManualUseCase:
                     completion_state=completion_state,
                     retention_state=retention_state,
                     windows_open=evidence.windows_open,
+                    catalog=projection.projection_state,
+                    reason_code=projection.reason_code,
+                    visual_coverage=visual_coverage,
                 )
             )
             telemetry_seconds += time.perf_counter() - summary_started
@@ -1357,4 +1465,16 @@ class IngestManualUseCase:
             skipped_duplicates=skipped_duplicates,
             failed_files=tuple(sorted(set(failed_files))),
             duration_seconds=duration_seconds,
+            tenant_id=tenant_id,
+            run_id=run_id,
+            completion_state=completion_state,
+            retention_state=retention_state,
+            integrity_state=integrity_state,
+            accounting=accounting,
+            sub_batches_committed=sub_batches_committed,
+            visual_degraded=visual_degraded_total,
+            visual_deferred=visual_deferred_total,
+            visual_coverage=visual_coverage,
+            projection_state=projection.projection_state,
+            reason_code=projection.reason_code,
         )

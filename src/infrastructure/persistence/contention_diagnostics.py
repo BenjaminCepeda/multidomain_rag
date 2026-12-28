@@ -13,11 +13,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 from collections.abc import Mapping
 from pathlib import Path
 from threading import Lock
 
 from src.domain.models.visual_contention import ContentionEvent, ContentionSnapshot
+from src.domain.ports.source_purge_invalidation import ITenantRunStatePurger
 from src.domain.ports.visual_contention_metrics import (
     IContentionStateReader,
     IVisualLatencyRecorder,
@@ -32,7 +34,9 @@ DIAGNOSTICS_DIR = "diagnostics"
 CONTENTION_FILE = "contention.jsonl"
 
 
-class FileContentionDiagnostics(IVisualLatencyRecorder, IContentionStateReader):
+class FileContentionDiagnostics(
+    IVisualLatencyRecorder, IContentionStateReader, ITenantRunStatePurger
+):
     """Append-only contention log plus a tenant-partitioned in-memory index."""
 
     def __init__(self, settings: Settings) -> None:
@@ -47,9 +51,15 @@ class FileContentionDiagnostics(IVisualLatencyRecorder, IContentionStateReader):
 
     def _ensure_loaded(self, tenant_id: str) -> None:
         with self._lock:
-            if tenant_id in self._loaded:
-                return
             path = self._path(tenant_id)
+            if tenant_id in self._loaded:
+                if path.is_file():
+                    return
+                # External deletion of run diagnostics without process restart:
+                # discard the cached ledger so stale budget exhaustion cannot leak.
+                self._memory.invalidate(tenant_id)
+                self._loaded.discard(tenant_id)
+                logger.info("CONTENTION_DIAG | action=external_deletion_detected")
             if path.is_file():
                 try:
                     lines = path.read_text(encoding="utf-8").splitlines()
@@ -94,3 +104,18 @@ class FileContentionDiagnostics(IVisualLatencyRecorder, IContentionStateReader):
     def snapshot(self, tenant_id: str) -> ContentionSnapshot:
         self._ensure_loaded(tenant_id)
         return self._memory.snapshot(tenant_id)
+
+    def purge_tenant_runs(self, tenant_id: str) -> None:
+        """Delete this tenant's durable diagnostics and reset its in-memory index."""
+        validate_identifier(tenant_id, field="tenant_id")
+        diagnostics_dir = self._root / tenant_id / DIAGNOSTICS_DIR
+        with self._lock:
+            if diagnostics_dir.is_dir():
+                shutil.rmtree(diagnostics_dir)
+            self._memory.invalidate(tenant_id)
+            self._loaded.discard(tenant_id)
+        logger.info(
+            "PURGE_INVALIDATION | action=purge_tenant_runs | component=contention_diagnostics "
+            "| status=ok | tenant_id=%s",
+            tenant_id,
+        )

@@ -157,3 +157,120 @@ Antes de declarar cierre en documentos de alta densidad (muchas páginas/figuras
 - `just gate` verde y suite TDD cubre los invariantes INV-A4/A5.
 
 [[.ai-wiki/00-spec-matrix]]
+
+## 12. Adenda D · Corrección de enfoque (v2) tras validación funcional rechazada
+
+Una primera remediación (`feat/phase4-d-addendum-impl`, sin merge) fue **rechazada por validación funcional real y retirada**; esta sección corrige el enfoque de fondo antes de re-implementar. La lección central: INV-A4 vive en la **proyección de catálogo** (ligada al compromiso BASE durable), no en la completitud integral; y la completitud visual es una **dimensión separada** que jamás debe convertir un compromiso base real en un falso negativo de catálogo.
+
+### 12.1 Diagnóstico del rechazo (auditoría de la implementación retirada)
+
+| # | Defecto de fondo | Síntoma funcional |
+|---|---|---|
+| 1 | Proyección de catálogo ligada a `completion_state=committed` (`decide_projection` v1) | Falso negativo perpetuo: en corridas reales las degradaciones visuales puntuales (`vlm_output_unparseable`) son inevitables => todo documento queda `partial`/`not_loaded` aunque su base esté comprometida y la fuente sea visible tras recargar => incoherencia catálogo↔proyección (INV-A4 se cumplía de forma destructiva) |
+| 2 | Cierre `completed` bloqueado por `visual_degraded>0` + `decide_completion` endurecido (`sub_batches_committed>0` sin el matiz "material indexable") | Run perpetuamente left-open; semántica de completitud de la Entrega B rota sin necesidad |
+| 3 | Coherencia contable de retención rota en el flujo parcial normal | `artifacts_retained=0` en el resumen con cientos de derivados retenidos en disco; solo el path de abort contaba retención |
+| 4 | `decide_base_visual_commit` invocado con el acumulado GLOBAL de degradados contra el tamaño de la VENTANA | `ValueError` no controlado en corridas multi-ventana con degradación masiva |
+
+### 12.2 Contrato v2 corregido
+
+**Proyección de catálogo (INV-A4 v2, decisión pura nueva):** `decide_catalog_projection(integrity_state, accounting, sub_batches_committed, persisted_units, quarantined_windows, aborted)` devuelve `loaded` **si y solo si** hay compromiso BASE durable: integridad `ok`, `accounting=square`, `sub_batches_committed>0` y unidades persistidas > 0. Es **independiente de la completitud visual**: un run `partial` (base comprometida, visual degradado/diferido) proyecta `loaded` con `visual_coverage` en `partial|deferred|quarantined` mostrada explícitamente. `not_loaded` solo con motivo cerrado: `aborted`, `quarantined_without_base`, `no_committed_units`, `integrity_mismatch`, `accounting_mismatch`. Prohibido: éxito/catálogo sin compromiso base; prohibido también el falso negativo de ocultar del catálogo una base comprometida.
+
+**Completitud (INV-A1, sin cambios de la Entrega B):** `decide_completion` conserva su semántica original (la exigencia de `sub_batches_committed>0` NO se traslada a la completitud; la evidencia de compromiso para INV-A4 se evalúa en la proyección). `partial` = base comprometida con unidades visuales no comprometidas (degradadas retenidas o diferidas), run left-open reentrable.
+
+**Aislamiento por ventana (INV-A5 v2):** `decide_base_visual_commit(window_total, degraded_in_window)` opera con conteo **por ventana** (nunca acumulados globales contra una ventana). Los ítems visuales degradados quedan retenidos (no comprometidos) y contables; la base de la ventana compromete incrementalmente por sub-lotes atómicos. Una ventana sin base comprometible se cuarentena sin revertir sub-lotes comprometidos.
+
+**Diferimiento acotado del carril visual (§11.4.3 operacionalizado):** cuando el pacer agota el presupuesto visual (`COOLDOWN_BUDGET_EXHAUSTED`), los ítems visuales **restantes** de la corrida se difieren: se comprometen como unidades base con estado `pending` (carril diferido P3.B, reentrable por `EnrichPendingVisualUseCase`), se detienen las llamadas VLM y la cobertura visual se reporta `deferred` con razón cerrada `visual_budget_exhausted`. El fail-fast P0 ante `vlm_unavailable` sostenido (guard `sustained_vlm_unavailable`) se **preserva** como contrato vigente: indisponibilidad real del servicio no se difiere, se corta de forma controlada tras publicar el estado durable honesto.
+
+**Coherencia contable de retención:** en **todos** los flujos (parcial incluido), los derivados de unidades no comprometidas se contabilizan como `artifacts_retained` con motivo cerrado; los derivados de unidades comprometidas/confirmadas quedan protegidos; la purga solo ocurre en `committed` con protección resuelta contra registros del manifiesto. `requested == persisted + retained(degradados) + deferred_comprometidos + failed` debe cuadrar por sub-lote.
+
+**Presentación:** la UI muestra `Catalogo: cargado|no cargado` (⇔ proyección), `Exito: si|no` (⇔ `loaded`), estado terminal, motivo cerrado, retención, cobertura visual y contadores; nunca infiere éxito por ausencia de excepción; DTO legacy sin campos durables degrada a `unknown`/`no cargado`.
+
+### 12.3 Anclas previstas v2 (remediación TDD)
+
+| Capa | Ancla prevista | Responsabilidad |
+|---|---|---|
+| Dominio | `src/domain/services/ingest_completion.py` | `decide_catalog_projection`, `decide_visual_coverage`, `decide_visual_lane_deescalation` (presupuesto agotado ⇒ defer), `decide_base_visual_commit` por ventana |
+| Aplicación | `src/application/use_cases/ingest_manual.py`, `src/application/dtos/ingestion_dtos.py` | Aislamiento por ventana con conteo local, defer por presupuesto con `visual_state=pending`, retención contable en todos los flujos, DTO aditivo (`projection_state`, `reason_code`, `visual_coverage`, `visual_deferred`, `sub_batches_committed`) |
+| Presentación | `src/presentation/web_app.py` | Render de catálogo/éxito ligado a `loaded` con cobertura visual explícita |
+| Pruebas | `tests/unit/**/test_*addendum_d_v2*.py` + ajustes legacy puntuales de ventanas mixtas | Falso negativo imposible (base comprometida ⇒ loaded), cero base ⇒ no cargado, defer por presupuesto, retención cuadrada, conteo por ventana |
+
+### 12.4 Criterios de aceptación v2 (verificación funcional)
+
+- Alta densidad con degradaciones visuales puntuales: base comprometida (chunks/sub-lotes > 0) ⇒ `completion=partial` + **`catalog=loaded`** + `visual_coverage=partial` + retención cuadrada (`artifacts_retained>0` contado) y coherencia catálogo↔proyección tras recarga.
+- Moderado sano: `committed` + `loaded` + `cleaned_committed` + `complete`.
+- Presupuesto visual agotado: cero llamadas VLM adicionales, restantes comprometidos base como `pending`, `visual_coverage=deferred`, razón `visual_budget_exhausted`, reanudable por P3.B.
+- Sin base comprometida (ventana 100% visual degradada o cero unidades): `not_loaded` con motivo cerrado, catálogo sin la fuente, sin purga, retención contada.
+- `vlm_unavailable` sostenido: fail-fast P0 controlado con estado durable honesto (sin Corpus parcialmente enriquecido).
+- Zero-Log preservado; `just gate` verde; suite TDD cubre los cinco criterios.
+
+[[.ai-wiki/00-spec-matrix]]
+
+### 12.5 Implementación y validación funcional v2 (cierre TDD)
+
+**Anclas efectivas (bidireccionales):** `src/domain/services/ingest_completion.py` (`decide_catalog_projection`, `decide_visual_coverage`, `decide_visual_lane_deescalation`, `decide_base_visual_commit`), `src/domain/services/hierarchical_persistence.py` (`window.is_square` con `maturity.deferred`), `src/domain/services/visual_enrichment_telemetry.py` (`accounting_state`, `record_visual_deferred`, `render_summary` con `catalog`/`reason_code`/`visual_coverage`), `src/application/use_cases/ingest_manual.py`, `src/application/dtos/ingestion_dtos.py`, `src/presentation/web_app.py`, `src/infrastructure/adapters/qdrant_adapter.py` (Zero-Log de ubicación de almacenamiento).
+
+**Pruebas:** `tests/unit/domain/test_ingest_completion_addendum_v2.py`, `tests/unit/application/test_ingest_manual_addendum_v2.py`, `tests/unit/presentation/test_web_app_addendum_v2.py`, `tests/unit/infrastructure/test_qdrant_zero_log.py`, más dos ajustes puntuales de contrato en `test_ingest_manual_p2.py` y `test_ingest_manual_sad16.py` (ventanas mixtas: base comprometida + visual aislado en lugar de cuarentena total).
+
+**Validación funcional real (LM Studio `http://172.24.224.1:1235/v1`, `qwen2.5-vl-7b-instruct`, `bge-m3`, Qdrant local; entorno aislado, sin tocar `data/` ni `.qdrant_data/`):**
+
+| Escenario | Resultado observado |
+|---|---|
+| PDF 2 páginas con imágenes tabulares, VLM real | `committed`, `projection_state=loaded`, `accounting=square`, `integrity_state=ok`, `sub_batches_committed=1`, `chunks_indexed=6`, `visual_coverage=complete`, `retention_state=cleaned_committed` |
+| Una respuesta VLM no parseable acotada + VLM real en el resto | `partial`, **`projection_state=loaded`** (sin falso negativo), `visual_coverage=partial`, `visual_degraded=1`, `accounting=square`, `retention_state=retained_uncommitted`, `sub_batches_committed=1`, `chunks_indexed=3`; UI renderiza `Catalogo: cargado`, `Exito: si`, `Cobertura visual: partial` |
+| `vlm_unavailable` sostenido (timeout HTTP real forzado) | Fail-fast P0 preservado: `aborted`, `projection_state=not_loaded`, `reason_code=aborted`, `accounting=square`, `artifacts_retained=4`, `artifacts_cleaned=0` (sin purga) |
+
+**Auditoría Zero-Log:** ni rutas, nombres de archivo, números de secretos ni contenido documental en logs, DTOs ni render de UI. Se detectó y corrigió mediante TDD una fuga pre-existente de rutas/URLs en `QdrantAdapter` (`QDRANT_STORAGE | action=connected | mode=local|remote`), cubierta por `test_qdrant_zero_log.py`.
+
+[[.ai-wiki/00-spec-matrix]]
+
+## 13. Adenda E · Invalidación de estado de corrida y adaptadores tras purga/borrado
+
+**Evidencia operativa (validación funcional del Arquitecto en la rama actual):** tras usar «Eliminar todas las fuentes ingestadas» y borrar manualmente archivos/directorios de corrida en disco **sin reiniciar el proceso**, un rechazo previo de rol visual siguió condicionando la re-ingesta; con las mismas acciones **más el reinicio del proceso**, la re-ingesta completó la indexación base de 492 fragmentos con diferimiento acotado (`visual_budget_exhausted`) y cierre `partial` cuadrado. La diferencia observable implica estado en memoria/adaptadores y registros de corrida no invalidados por la purga.
+
+### 13.1 Diagnóstico de acoplamiento (auditado en código)
+
+| # | Estado pegajoso | Mecanismo | Efecto tras purga/borrado sin reinicio |
+|---|---|---|---|
+| 1 | Manifiestos y checkpoints de corrida | `ManageSourcesUseCase.clear_all()` purga vectores, originales e imágenes extraídas, pero **no** `data/processed_files/<tenant>/runs/` | Historial de `run_id` y ventanas previas sobrevive a «Eliminar todas»; reanudación/reconciliación puede apoyarse en corridas ya borradas |
+| 2 | Índice en memoria de contención | `FileContentionDiagnostics._loaded` y `_memory` (`FileContentionDiagnostics._ensure_loaded` no detecta la desaparición de `contention.jsonl`) | El presupuesto/cooldown agotado y los contadores de la corrida anterior se arrastran a la nueva (`cooldown_budget_exhausted`), aun tras borrado manual del archivo |
+| 3 | Caché visual y referencia de latencia en la ingesta | `IngestManualUseCase._visual_cache` (`InMemoryVisualEnrichmentCache`) y `_reference_inference_ms` viven por instancia, no por corrida | Posible reutilización de representaciones de documentos purgados y referencias de latencia obsoletas; sin invalidación explícita |
+| 4 | Estado volátil del adaptador LLM y ciclo de vida de rol | `LocalLLMAdapter._router_breaker`, `_health_ok`/`_health_checked_at`, `_lifecycle._active_role/_active_model` y contadores thread-local `_local` | Un rechazo previo de rol visual o un breaker abierto sigue condicionando la siguiente corrida hasta vencimiento de cota o reinicio del proceso |
+
+### 13.2 Contrato objetivo (ISP / hexagonal)
+
+- **Puerto segregado** `src/domain/ports/source_purge_invalidation.py`: `ITenantRunStatePurger.purge_tenant_runs(tenant_id)` (estado durable de corrida por tenant) e `IRuntimeStateInvalidator.invalidate_runtime_state(tenant_id)` (estado volátil en memoria). Dominio puro; sin transporte, filesystem ni inferencia.
+- **`ManageSourcesUseCase.clear_all()`** orquesta, tras el purge vectorial y de artefactos y solo si ese purge succeedió, la invalidación de todos los purgers/invalidators inyectados, aislando cada componente (`try/except` por componente, `error_type` cerrado en log, sin abortar la cascada). La firma permanece retrocompatible (coordinadores opcionales).
+- **`FileManifestStore.purge_tenant_runs(tenant_id)`**: borra exclusivamente `data/processed_files/<tenant>/runs/` con `validate_identifier`, sin tocar otros tenants.
+- **`FileContentionDiagnostics.purge_tenant_runs(tenant_id)`** e **`InMemoryContentionMetrics.invalidate(tenant_id)`**: borra `diagnostics/` del tenant, limpia su índice en memoria y descarta `tenant_id` de `_loaded`; además `_ensure_loaded` detecta la desaparición externa del archivo y reinicia el índice del tenant (borrado manual sin reinicio).
+- **`InMemoryVisualEnrichmentCache.invalidate(tenant_id)`** y **`IngestManualUseCase.invalidate_runtime_state(tenant_id)`**: descarta únicamente entradas del tenant y `_reference_inference_ms`.
+- **`LocalLLMAdapter.invalidate_runtime_state(tenant_id)`** y **`ModelLifecycleManager.reset()`**: reinician breaker, caché de salud y rol/modelo activo bajo lock; limpian contadores thread-local del hilo actual. **No** alteran timeouts, endpoint ni modelos configurados, **no** fuerzan disponibilidad del rol visual y **no** ejecutan inferencia de prueba ni reintentos ciegos: la política pasiva `evaluate_vision_readiness` (SAD-18) y el rechazo legítimo del servidor permanecen intactos y trazables.
+- **`CompositionRoot`** conecta `manifest_store`, `contention`, `ingest_uc` y `llm` al caso de uso de purga.
+
+### 13.3 Invariantes, Zero-Log y criterios de aceptación TDD
+
+- Aislamiento estricto por tenant en todo estado durable y caché; `run_id`/`tenant_id` validados, sin path traversal. Estado de proceso único (breaker/lifecycle del adaptador LLM) se documenta como global a la estación local, no multi-inquilino concurrente.
+- Logs `PURGE_INVALIDATION` con `action`, `component`, `status`, `tenant_id` y `error_type` únicamente: sin rutas, hashes crudos, nombres de archivo, *prompts*, *payloads* ni contenido documental.
+- **RED→GREEN→Refactor:** (a) `clear_all()` purga runs/diagnostics e invalida caché/lifecycle/breaker/salud; (b) fallo aislado de un invalidator no aborta la cascada ni oculta el fallo en log; (c) borrado externo de `contention.jsonl` sin reinicio reinicia el índice y no arrastra presupuesto agotado; (d) caché visual y referencia de latencia no sobreviven a purga del tenant; (e) el rechazo legítimo de rol visual sigue siendo trazable tras invalidación (sin POST, sin falso positivo de residencia).
+- Compuertas: `just gate` y `pytest` con cobertura ≥80%, `maas sync`/`check` y `MEMORY.md` sincronizados en la misma iteración.
+
+[[.ai-wiki/00-spec-matrix]] · [[.ai-wiki/spec-phase4-c-visual-role-lifecycle]] · [[.ai-wiki/spec-contracts-schemas]]
+
+### 13.4 Cierre TDD y validación funcional real (sin reinicio de proceso)
+
+**Anclas efectivas (bidireccionales):** `src/domain/ports/source_purge_invalidation.py` (`ITenantRunStatePurger`, `IRuntimeStateInvalidator`), `src/application/use_cases/manage_sources.py` (orquestación aislada + endurecimiento Zero-Log de `SOURCE_DELETE`/`PHYSICAL_CLEAR_ALL`/`EXTRACTED_IMAGES_PURGE`, que registraban nombres de fuente/archivo), `src/infrastructure/persistence/ingestion_manifest.py` (`purge_tenant_runs`), `src/infrastructure/persistence/contention_diagnostics.py` (`purge_tenant_runs` + detección de borrado externo en `_ensure_loaded`), `src/domain/services/visual_contention.py` (`invalidate`), `src/domain/services/visual_enrichment_cache.py` (`invalidate`), `src/application/use_cases/ingest_manual.py` (`invalidate_runtime_state`), `src/infrastructure/adapters/local_llm_adapter.py` (`invalidate_runtime_state`, `_CircuitBreaker.reset`), `src/infrastructure/adapters/model_lifecycle.py` (`reset`), `src/infrastructure/composition/root.py` (wiring).
+
+**Pruebas RED→GREEN→Refactor:** `tests/unit/application/test_manage_sources_purge_invalidation.py`, `tests/unit/infrastructure/test_contention_diagnostics_purge.py`, `tests/unit/domain/test_purge_invalidation_state.py`, `tests/unit/infrastructure/test_local_llm_adapter_purge_invalidation.py`, `tests/unit/application/test_ingest_manual_purge_invalidation.py` (11 casos nuevos).
+
+**Validación funcional real (LM Studio, arnés aislado `/tmp/opencode/validation_v2/purge`, mismo proceso, sin reinicio):**
+
+| Fase | Observación |
+|---|---|
+| A · estado contaminado | `breaker=open`, `active_role=vision`, `contention=budget_exhausted`, manifiesto de corrida previa presente, caché visual y referencia de latencia pobladas |
+| B · «Eliminar todas» en el mismo proceso | `breaker=closed`, `active_role=null`, caché de salud invalidada, `contention=nominal`, manifiesto y `runs/` eliminados, caché visual y referencias en 0; `PURGE_INVALIDATION | components=4 | failures=0` |
+| C · re-ingesta en el mismo proceso | `committed`, `projection_state=loaded`, `accounting=square`, `integrity_state=ok`, `retention_state=cleaned_committed`, `sub_batches_committed=1`, `chunks_indexed=4`, `visual_coverage=complete` |
+
+**Auditoría Zero-Log:** nombre de documento marcado, `run_id` de corrida previa, rutas, endpoints y nombres de modelo ausentes de `purge_validation.log`. El rechazo pasivo legítimo de rol visual (`evaluate_vision_readiness`) permanece intacto: tras invalidación se re-evalúa con `GET /models` en frío, sin `POST` de prueba ni reintento ciego.
+
+Compuertas: `just gate` ✅ · `pytest` 529/529 (87.71%) · `maas sync`/`check` ✅ (0 colgantes, 0 aislados; ciclos bidireccionales por diseño).
+
+[[.ai-wiki/00-spec-matrix]] · [[.ai-wiki/spec-phase4-c-visual-role-lifecycle]] · [[.ai-wiki/spec-contracts-schemas]]

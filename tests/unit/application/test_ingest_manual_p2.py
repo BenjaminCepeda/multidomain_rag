@@ -162,8 +162,11 @@ def test_abrupt_engine_drop_triggers_bounded_cooldown_and_preserves_global_abort
     assert slept == [0.1]
     assert _field(summary, "degraded") == "1"
     assert _field(summary, "accounting") == "square"
-    assert _field(summary, "windows_quarantined") == "1"
-    assert _field(summary, "windows_committed") == "0"
+    # SAD-16 §12: degraded visual is isolated/retained while the remaining
+    # base units commit as a partial window (no whole-window quarantine).
+    assert _field(summary, "windows_partial") == "1"
+    assert _field(summary, "windows_committed") == "1"
+    assert _field(summary, "catalog") == "loaded"
 
 
 def test_checkpoint_continuity_on_late_abort_without_degraded_persistence(

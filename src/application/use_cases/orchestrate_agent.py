@@ -1,5 +1,5 @@
 # Spec anchor: [[spec-multimodal-flows]] §8.5/§8.6 · [[spec-technical-debt]]
-# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] · [[spec-phase4-c-visual-role-lifecycle]]
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] §13 · [[spec-phase4-c-visual-role-lifecycle]]
 # Contract: [[spec-contracts-schemas]] §10.7
 # src/application/use_cases/orchestrate_agent.py
 import logging
@@ -18,11 +18,22 @@ from src.application.dtos.agent_dtos import (
 from src.domain.exceptions.core_errors import DomainBaseError, UnsupportedVisionModelError
 from src.domain.models.document import ManualChunk
 from src.domain.models.embedding import EmbeddingVector
+from src.domain.models.router_diagnostics import (
+    CONTRAST_BASELINE,
+    CONTRAST_CHANGED,
+    CONTRAST_NONE,
+    ROUTER_DEGRADATION_CODES,
+    RouterTurnEvidence,
+)
 from src.domain.models.service_status import LLMServiceStatus
 from src.domain.models.telemetry import LLMCallMetrics, PhaseTimings, TurnTrace
 from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.embedding_service import IEmbeddingService
 from src.domain.ports.llm_engine import ILLMEngine
+from src.domain.ports.router_diagnostics import (
+    IRouterEvidenceRecorder,
+    IRouterTelemetryProvider,
+)
 from src.domain.ports.vector_repository import IVectorRepository
 from src.domain.ports.vision_readiness import IVisionReadinessProvider
 from src.domain.ports.visual_enrichment_ledger import IVisualCoverageReader
@@ -102,6 +113,10 @@ class OrchestrateAgentUseCase:
         settings: Settings,
         coverage_reader: IVisualCoverageReader | None = None,
         readiness_provider: IVisionReadinessProvider | None = None,
+        router_telemetry_provider: IRouterTelemetryProvider | None = None,
+        router_evidence_recorder: IRouterEvidenceRecorder | None = None,
+        contrast_mode: str = CONTRAST_NONE,
+        contrast_configuration_code: str = CONTRAST_NONE,
     ) -> None:
         self._llm: ILLMEngine = llm_engine
         self._repo: IVectorRepository = vector_repo
@@ -111,6 +126,12 @@ class OrchestrateAgentUseCase:
             coverage_reader or MetadataVisualCoverageReader()
         )
         self._readiness_provider = readiness_provider
+        self._router_telemetry_provider = router_telemetry_provider
+        self._router_evidence_recorder = router_evidence_recorder
+        if contrast_mode not in (CONTRAST_NONE, CONTRAST_BASELINE, CONTRAST_CHANGED):
+            raise ValueError("unknown router contrast mode")
+        self._contrast_mode = contrast_mode
+        self._contrast_configuration_code = contrast_configuration_code
 
     def execute(self, payload: InboundPayloadDTO) -> OutboundResponseDTO:
         turn_id = uuid.uuid4().hex
@@ -150,6 +171,7 @@ class OrchestrateAgentUseCase:
         vision_outcome = "none"
         precheck_seconds = 0.0
         vision_decision = None
+        router_evidence: RouterTurnEvidence | None = None
 
         try:
             routing_start = time.perf_counter()
@@ -174,10 +196,12 @@ class OrchestrateAgentUseCase:
                 routing_seconds = time.perf_counter() - routing_start
                 router_metrics = self._llm.consume_call_metrics()
 
+            router_degradation_code: str | None = None
             if router_degraded:
                 # Report the transport root cause (timeout, unavailable,
                 # circuit open, ...) instead of only the exception class.
                 error_code = self._router_root_cause(router_metrics, error_code)
+                router_degradation_code = error_code
                 degradation_code = error_code
                 logger.warning(
                     "ROUTER_FALLBACK | turn_id=%s | tool=%s | reason=%s",
@@ -185,6 +209,14 @@ class OrchestrateAgentUseCase:
                     used_tool,
                     error_code,
                 )
+            # Capture once per turn, immediately after the router phase:
+            # selective durable evidence only for degraded turns or explicit
+            # baseline/changed contrast (SAD-17 §13, INV-B5).
+            router_evidence = self._capture_router_evidence(
+                turn_id,
+                degradation_code=router_degradation_code,
+                decision_produced=not router_degraded,
+            )
 
             if visual_intent and used_tool != "analizar_imagen":
                 logger.info(
@@ -387,6 +419,7 @@ class OrchestrateAgentUseCase:
                                         retrieval_seconds=retrieval_seconds,
                                         evidence_seconds=evidence_seconds,
                                         prompt_seconds=prompt_seconds,
+                                        router_evidence=router_evidence,
                                     )
                                 vision_degraded = True
                                 error_code = readiness_decision.code
@@ -526,6 +559,7 @@ class OrchestrateAgentUseCase:
                     degradation_code=error_code,
                     degraded_phase="router",
                     exempt_category=exempt_category,
+                    router_evidence=router_evidence,
                 )
 
             attach_images = used_tool == "analizar_imagen"
@@ -653,6 +687,7 @@ class OrchestrateAgentUseCase:
                 degraded_phase=effective_degraded_phase,
                 exempt_category=exempt_category,
                 vision_outcome=vision_outcome,
+                router_evidence=router_evidence,
             )
 
         except DomainBaseError as exc:
@@ -705,6 +740,7 @@ class OrchestrateAgentUseCase:
                 degraded_phase=phase,
                 degradation_code=degradation_code,
                 exempt_category=exempt_category,
+                router_evidence=router_evidence,
             )
         except Exception as exc:
             code = type(exc).__name__
@@ -754,6 +790,7 @@ class OrchestrateAgentUseCase:
                 degraded_phase=phase,
                 degradation_code=degradation_code,
                 exempt_category=exempt_category,
+                router_evidence=router_evidence,
             )
 
     @staticmethod
@@ -766,6 +803,43 @@ class OrchestrateAgentUseCase:
         queue_wait = max(0.0, metrics.queue_wait_seconds)
         inference = max(0.0, generation_wall - image_prep - queue_wait)
         return image_prep, inference, metrics
+
+    def _capture_router_evidence(
+        self,
+        turn_id: str,
+        *,
+        degradation_code: str | None,
+        decision_produced: bool,
+    ) -> RouterTurnEvidence | None:
+        """Build, log and selectively persist one Zero-Log router evidence package.
+
+        Durable recording is strictly limited to degraded router turns or
+        explicitly requested baseline/changed contrast turns (SAD-17 §13).
+        Healthy turns without contrast emit neither a log line nor a record.
+        """
+        degraded_router = degradation_code in ROUTER_DEGRADATION_CODES
+        contrast = self._contrast_mode in (CONTRAST_BASELINE, CONTRAST_CHANGED)
+        if self._router_telemetry_provider is None or not (degraded_router or contrast):
+            return None
+        snapshot = self._router_telemetry_provider.router_telemetry_snapshot()
+        evidence = RouterTurnEvidence(
+            turn_id=turn_id,
+            tenant_id=str(getattr(self._settings, "tenant_id", "default")),
+            latency=snapshot.latency,
+            breaker=snapshot.breaker,
+            residency=snapshot.residency,
+            sequential=snapshot.sequential,
+            single_tenant=snapshot.single_tenant,
+            effective_concurrency=snapshot.effective_concurrency,
+            degradation_code=degradation_code if degraded_router else None,
+            contrast_mode=self._contrast_mode,
+            contrast_configuration_code=self._contrast_configuration_code,
+            decision_produced=decision_produced,
+        )
+        logger.info(evidence.format_line())
+        if self._router_evidence_recorder is not None:
+            self._router_evidence_recorder.record(evidence)
+        return evidence
 
     @staticmethod
     def _router_root_cause(metrics: LLMCallMetrics | None, fallback: str | None) -> str | None:
@@ -1075,6 +1149,7 @@ class OrchestrateAgentUseCase:
         degraded_phase: str = "none",
         degradation_code: str | None = None,
         exempt_category: str = "none",
+        router_evidence: RouterTurnEvidence | None = None,
     ) -> OutboundResponseDTO:
         return OutboundResponseDTO(
             response_text=(
@@ -1090,6 +1165,7 @@ class OrchestrateAgentUseCase:
             degradation_code=degradation_code or error_code,
             degraded_phase=degraded_phase,
             exempt_category=exempt_category,
+            router_evidence=router_evidence,
         )
 
     def _readiness_decision(self, has_textual_basis: bool) -> VisionReadinessDecision | None:
@@ -1120,6 +1196,7 @@ class OrchestrateAgentUseCase:
         retrieval_seconds: float,
         evidence_seconds: float,
         prompt_seconds: float,
+        router_evidence: RouterTurnEvidence | None = None,
     ) -> OutboundResponseDTO:
         """Controlled reject or traceable degradation without vision inference."""
         timings = PhaseTimings(
@@ -1171,6 +1248,7 @@ class OrchestrateAgentUseCase:
             degraded_phase="vision",
             exempt_category=exempt_category,
             vision_outcome=decision.outcome,
+            router_evidence=router_evidence,
         )
 
     @staticmethod

@@ -18,6 +18,18 @@ class IngestionResultDTO:
     skipped_duplicates: int
     failed_files: tuple[str, ...]
     duration_seconds: float
+    tenant_id: str = "default"
+    run_id: str = ""
+    completion_state: str = "unknown"
+    retention_state: str = "none"
+    integrity_state: str = "ok"
+    accounting: str = "square"
+    sub_batches_committed: int = 0
+    visual_degraded: int = 0
+    visual_deferred: int = 0
+    visual_coverage: str = "complete"
+    projection_state: str = "not_loaded"
+    reason_code: str = "none"
 
 
 @dataclass(frozen=True)

@@ -433,7 +433,12 @@ class WindowManifest:
     def is_square(self) -> bool:
         if not self.maturity.is_square(self.requested):
             return False
-        if self.persisted != (self.maturity.enriched + self.maturity.reused + self.maturity.plain):
+        if self.persisted != (
+            self.maturity.enriched
+            + self.maturity.reused
+            + self.maturity.plain
+            + self.maturity.deferred
+        ):
             return False
         if self.quarantined != self.maturity.degraded:
             return False

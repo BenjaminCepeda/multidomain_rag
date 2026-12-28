@@ -14,6 +14,7 @@ from src.domain.ports.visual_enrichment_cache import (
     IVisualEnrichmentCache,
     VisualEnrichmentCacheKey,
 )
+from src.domain.services.hierarchical_persistence import validate_identifier
 
 
 class InMemoryVisualEnrichmentCache(IVisualEnrichmentCache):
@@ -31,3 +32,11 @@ class InMemoryVisualEnrichmentCache(IVisualEnrichmentCache):
     def put(self, key: VisualEnrichmentCacheKey, value: dict[str, object]) -> None:
         with self._lock:
             self._entries[key] = dict(value)
+
+    def invalidate(self, tenant_id: str) -> None:
+        """Discard cached representations belonging only to ``tenant_id``."""
+        validate_identifier(tenant_id, field="tenant_id")
+        with self._lock:
+            stale = [key for key in self._entries if key.tenant_id == tenant_id]
+            for key in stale:
+                del self._entries[key]

@@ -1,10 +1,12 @@
 # Spec anchor: [[spec-local-environment]] · [[spec-legacy-baseline]]
-# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] §4/§11
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] §4/§11/§13 (Adenda D v2)
 # src/infrastructure/config/settings.py
 from pathlib import Path
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from src.domain.models.router_diagnostics import CONTRAST_MODES
 
 
 class Settings(BaseSettings):
@@ -142,6 +144,9 @@ class Settings(BaseSettings):
     ingest_vlm_force_reingest: bool = Field(default=False)
     ingest_diagnostics_enabled: bool = Field(default=False)
     ingest_artifact_cleanup_enabled: bool = Field(default=True)
+    # --- Router contrast mode (SAD-17 §13, closed taxonomy) ---
+    router_contrast_mode: str = Field(default="none")
+    router_contrast_configuration_code: str = Field(default="none")
 
     @model_validator(mode="after")
     def _validate_adaptive_cooldown_budgets(self) -> "Settings":
@@ -154,6 +159,8 @@ class Settings(BaseSettings):
             raise ValueError("max cooldown must fit within queue timeout")
         if self.ingest_adaptive_cooldown_budget_ms < self.ingest_adaptive_cooldown_max_ms:
             raise ValueError("cooldown budget must cover at least one max wait")
+        if self.router_contrast_mode not in CONTRAST_MODES:
+            raise ValueError("unknown router contrast mode")
         self._validate_router_budget_hierarchy()
         return self
 

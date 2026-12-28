@@ -204,3 +204,21 @@ Una primera remediación (`feat/phase4-d-addendum-impl`, sin merge) fue **rechaz
 - Zero-Log preservado; `just gate` verde; suite TDD cubre los cinco criterios.
 
 [[.ai-wiki/00-spec-matrix]]
+
+### 12.5 Implementación y validación funcional v2 (cierre TDD)
+
+**Anclas efectivas (bidireccionales):** `src/domain/services/ingest_completion.py` (`decide_catalog_projection`, `decide_visual_coverage`, `decide_visual_lane_deescalation`, `decide_base_visual_commit`), `src/domain/services/hierarchical_persistence.py` (`window.is_square` con `maturity.deferred`), `src/domain/services/visual_enrichment_telemetry.py` (`accounting_state`, `record_visual_deferred`, `render_summary` con `catalog`/`reason_code`/`visual_coverage`), `src/application/use_cases/ingest_manual.py`, `src/application/dtos/ingestion_dtos.py`, `src/presentation/web_app.py`, `src/infrastructure/adapters/qdrant_adapter.py` (Zero-Log de ubicación de almacenamiento).
+
+**Pruebas:** `tests/unit/domain/test_ingest_completion_addendum_v2.py`, `tests/unit/application/test_ingest_manual_addendum_v2.py`, `tests/unit/presentation/test_web_app_addendum_v2.py`, `tests/unit/infrastructure/test_qdrant_zero_log.py`, más dos ajustes puntuales de contrato en `test_ingest_manual_p2.py` y `test_ingest_manual_sad16.py` (ventanas mixtas: base comprometida + visual aislado en lugar de cuarentena total).
+
+**Validación funcional real (LM Studio `http://172.24.224.1:1235/v1`, `qwen2.5-vl-7b-instruct`, `bge-m3`, Qdrant local; entorno aislado, sin tocar `data/` ni `.qdrant_data/`):**
+
+| Escenario | Resultado observado |
+|---|---|
+| PDF 2 páginas con imágenes tabulares, VLM real | `committed`, `projection_state=loaded`, `accounting=square`, `integrity_state=ok`, `sub_batches_committed=1`, `chunks_indexed=6`, `visual_coverage=complete`, `retention_state=cleaned_committed` |
+| Una respuesta VLM no parseable acotada + VLM real en el resto | `partial`, **`projection_state=loaded`** (sin falso negativo), `visual_coverage=partial`, `visual_degraded=1`, `accounting=square`, `retention_state=retained_uncommitted`, `sub_batches_committed=1`, `chunks_indexed=3`; UI renderiza `Catalogo: cargado`, `Exito: si`, `Cobertura visual: partial` |
+| `vlm_unavailable` sostenido (timeout HTTP real forzado) | Fail-fast P0 preservado: `aborted`, `projection_state=not_loaded`, `reason_code=aborted`, `accounting=square`, `artifacts_retained=4`, `artifacts_cleaned=0` (sin purga) |
+
+**Auditoría Zero-Log:** ni rutas, nombres de archivo, números de secretos ni contenido documental en logs, DTOs ni render de UI. Se detectó y corrigió mediante TDD una fuga pre-existente de rutas/URLs en `QdrantAdapter` (`QDRANT_STORAGE | action=connected | mode=local|remote`), cubierta por `test_qdrant_zero_log.py`.
+
+[[.ai-wiki/00-spec-matrix]]

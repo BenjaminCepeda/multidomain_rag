@@ -1,7 +1,8 @@
-# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] · [[spec-phase4-c-visual-role-lifecycle]]
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] §13 · [[spec-phase4-c-visual-role-lifecycle]]
 from dataclasses import dataclass
 from typing import Any
 
+from src.domain.models.router_diagnostics import RouterTurnEvidence
 from src.domain.models.telemetry import PhaseTimings
 from src.domain.services.query_intent import EXEMPT_CATEGORIES
 from src.domain.services.vision_readiness import VISION_OUTCOMES
@@ -68,6 +69,7 @@ class OutboundResponseDTO:
     degraded_phase: str = "none"
     exempt_category: str = "none"
     vision_outcome: str = "none"
+    router_evidence: RouterTurnEvidence | None = None
 
     def __post_init__(self) -> None:
         if self.evidence_state not in EVIDENCE_STATES:

@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-multimodal-flows]] · [[spec-technical-debt]]
+# Spec anchor: [[spec-phase4-a-ingest-integrity]] §12.4 (Zero-Log)
 # src/infrastructure/adapters/qdrant_adapter.py
 import logging
 from collections.abc import Mapping, Sequence
@@ -81,15 +82,17 @@ class QdrantAdapter(IVectorRepository, IPendingVisualSelector, IVisualStatePromo
                     url=location, timeout=int(settings.qdrant_timeout_seconds)
                 )
                 self._client.get_collections()
-                logger.info(f"Conectado a Qdrant remoto en: {location}")
+                logger.info("QDRANT_STORAGE | action=connected | mode=remote")
             except Exception as e:
                 logger.warning(
-                    f"No se pudo conectar a Qdrant remoto: {e}. Cambiando a almacenamiento local."
+                    "QDRANT_STORAGE | action=fallback_local | reason=remote_unavailable "
+                    "| error_type=%s",
+                    type(e).__name__,
                 )
                 self._client = QdrantClient(path=self._local_fallback_path)
         else:
             local_path = location or self._local_fallback_path
-            logger.info(f"Usando Qdrant local en: {local_path}")
+            logger.info("QDRANT_STORAGE | action=connected | mode=local")
             self._client = QdrantClient(path=local_path)
 
     def has_data(self) -> bool:

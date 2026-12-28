@@ -4,17 +4,17 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 ---
 
-## 1. Estado del proyecto (2026-12-27, remediación Adenda D v2 tras validación funcional rechazada)
+## 1. Estado del proyecto (2026-12-28, Adenda D v2 implementada y validada con LM Studio real)
 
 | Campo | Valor |
 |---|---|
 | Rama de trabajo | `feat/phase4-d-addendum-v2-impl` (creada desde `develop` @ `02f3b86` limpio; la rama v1 `feat/phase4-d-addendum-impl` fue retirada tras validación funcional del Arquitecto) |
 | Propósito de la rama | Remediación Adenda D con enfoque corregido v2: proyección de catálogo ligada al compromiso BASE durable (no a la completitud visual), cierre base desbloqueado, diferimiento acotado del carril visual por presupuesto, coherencia contable de retención en todos los flujos y conteo de aislamiento por ventana; SAD-17 con persistencia durable selectiva por turno degradado/contraste |
-| Base de código | `develop` @ `77fcecf` (SAD-16/17/18 implementadas; Adenda C mergeada PR #68) |
-| Wiki | 18 nodos en `.ai-wiki/` (SAD-16/SAD-17 extendidas con Adenda D; SAD-15 **Revertida**); 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
+| Base de código | `develop` @ `02f3b86` (merge PR #69, Adenda D spec-only; SAD-16/17/18 implementadas; Adenda C mergeada PR #68) |
+| Wiki | 18 nodos en `.ai-wiki/` (SAD-16 §12.5 y SAD-17 §13.1 cerradas con implementación y validación real; SAD-15 **Revertida**); 0 colgantes; 0 aislados; ciclos por diseño (wikilinks bidireccionales) |
 | Grafo `maas` | tenant `multidomian_rag`, DB `~/.local/share/maas/maas.db`, sincronizado tras esta iteración (0 colgantes, 0 aislados; ciclos por wikilinks bidireccionales) |
-| Compuertas | `ruff` ✅ · `format` ✅ (161 archivos) · `mypy` ✅ (75 fuentes) · `pytest` ✅ (472/472, 87.18%) · `just gate` ✅ (sin cambios de código; verificación de no regresión) |
-| Pruebas | 472/472 pasan, cobertura 87.18% >= 80% (línea base sin cambios; Adenda D es spec-only, remediación TDD diferida) |
+| Compuertas | `ruff` ✅ · `format` ✅ (173 archivos) · `mypy` ✅ (79 fuentes) · `pytest` ✅ (518/518, 87.61%) · `just gate` ✅ |
+| Pruebas | 518/518 pasan, cobertura 87.61% >= 80% (incluye 7 archivos RED→GREEN de Adenda D v2 + `test_qdrant_zero_log.py`) |
 | PR | PRs previos mergeados (#53–#68). PR de esta rama lo crea/fusiona el Arquitecto; `AGENTS.md` §5 fija plantilla exacta de entrega en Inglés |
 
 ---
@@ -23,6 +23,7 @@ Bitácora de estado, decisiones y pendientes. Fuente documental: `.ai-wiki/` (í
 
 | Fecha | Acción | Resultado |
 |---|---|---|
+| 2026-12-28 | **Implementación TDD Red→Green→Refactor + validación funcional real Adenda D v2** en `feat/phase4-d-addendum-v2-impl` (LM Studio accesible en `http://172.24.224.1:1235/v1`: `qwen3-14b`, `qwen2.5-vl-7b-instruct`, `bge-m3`; arneses aislados en `/tmp/opencode/validation_v2`, sin tocar `data/` ni `.qdrant_data/`) | SAD-16 v2: ingesta real `committed`/`loaded`/`square`/`cleaned_committed`, degradación visual acotada `partial`/**`loaded`**/`visual_coverage=partial`/`retention_state=retained_uncommitted` (sin falso negativo de catálogo), y `vlm_unavailable` sostenido => `aborted`/`not_loaded`/`artifacts_retained=4` (fail-fast P0 + retención cuadrada). SAD-17 v2: `ROUTER_EVIDENCE` Zero-Log + JSONL por tenant, persistencia selectiva, residencia pasiva real, breaker abierto a los 3 fallos; reproducción real de `router_timeout` a ~20.007 s frente a presupuesto 20.000 s. **Bloqueo de infraestructura divulgado:** LM Studio devolvió HTTP 500 intermitente (`Model is unloaded`) en contraste base/cambio; ningún cambio de cota aceptado sin recuperación observable (`rejected_timeout_shifted` demostrado en TDD). Auditoría Zero-Log detectó y corrigió fuga pre-existente de rutas/URLs en `QdrantAdapter` (`QDRANT_STORAGE`), cubierta por TDD. Compuertas: `just gate` ✅, `pytest` 518/518 (87.61%). |
 | 2026-12-27 | **Validación funcional del Arquitecto: implementación Adenda D v1 RECHAZADA y retirada** (rama `feat/phase4-d-addendum-impl` eliminada de local/origin; sin merge a `develop`) | Auditoría de rechazo contra la spec §11.3/§11.4: (1) la proyección de catálogo se ligó a `completion_state=committed`, produciendo **falso negativo** perpetuo en corridas reales (degradaciones visuales puntuales inevitables => `partial`/`not_loaded` pese a base comprometida y fuente visible tras recargar => incoherencia catálogo↔proyección); (2) cierre `completed` bloqueado por `visual_degraded>0` con run perpetuamente left-open y `decide_completion` endurecido sin el matiz "material indexable" de INV-A4; (3) **coherencia contable de retención rota** en flujo parcial normal: `artifacts_retained=0` en el resumen con cientos de derivados retenidos en disco (solo el path de abort contaba); (4) `decide_base_visual_commit` invocado con el acumulado GLOBAL de degradados contra el tamaño de VENTANA => `ValueError` no controlado en multi-ventana con degradación masiva. |
 | 2026-12-27 | **Retoma desde línea base limpia `develop` @ `02f3b86` con enfoque corregido v2** (secuencia obligatoria: spec y matriz primero, luego TDD) | Corrección de fondo: `decide_catalog_projection` ligada exclusivamente a compromiso BASE durable (integridad `ok` + `accounting=square` + `sub_batches_committed>0` + unidades>0), independiente de la completitud visual; `decide_completion` restaurado a semántica Entrega B (INV-A4 vive en la proyección, no en la completitud); diferimiento acotado del carril visual al agotar el presupuesto del pacer (visuales restantes comprometidos base como `pending` reentrables vía P3.B, razón cerrada `visual_budget_exhausted`, sin más llamadas VLM); retención contable cuadrada en todos los flujos (derivados de unidades degradadas retenidas contados con motivo cerrado); aislamiento con conteo por VENTANA; fail-fast P0 ante `vlm_unavailable` sostenido preservado (contrato vigente). |
 | 2026-12-17 | Verificación obligatoria previa: `MEMORY.md` ausente, `.ai-wiki/` vacía, `maas query list` = 0 nodos | Confirmado estado inicial |
@@ -100,6 +101,8 @@ Registro completo: [[.ai-wiki/spec-adr-observed]].
 2. **Centralizar Markdown:** la SAD raíz se migró a `.ai-wiki/`; fuera de la wiki quedan `README.md` y `AGENTS.md`.
 3. **Cobertura:** escalado al Arquitecto y decisión de documentar D-01 sin cambiar código, pruebas ni umbrales.
 4. **Wikilinks:** se usan IDs con prefijo `.ai-wiki/` porque `maas sync .ai-wiki` genera nodos con ese prefijo. Los enlaces en ambos sentidos producen ciclos reportados por `maas check`; se aceptan como consecuencia de la bidireccionalidad exigida.
+5. **Adenda D v2:** INV-A4 se evalúa en la proyección de catálogo ligada al compromiso BASE durable, nunca en la completitud visual; la retención se contabiliza en todos los flujos; el aislamiento usa conteo por ventana. INV-B5 persiste de forma selectiva solo turnos degradados o de contraste explícito y rechaza desplazamientos de timeout sin recuperación observable.
+6. **Zero-Log de infraestructura:** se enmascararon rutas/URLs en los logs de `QdrantAdapter` (`QDRANT_STORAGE`) tras detectarlas en la auditoría funcional real; cubierto por `test_qdrant_zero_log.py`.
 
 ---
 
@@ -114,8 +117,8 @@ Registro completo: [[.ai-wiki/spec-adr-observed]].
 | 5 | Centralizar `os.getenv` y reforzar regla de dependencias (D-07/D-08/D-11) | [[.ai-wiki/spec-contracts-schemas]] |
 | 6 | `.env.example`, CI con las cuatro compuertas y fixture mínimo (D-13/D-16/D-17) | [[.ai-wiki/spec-local-environment]] |
 | 7 | Definir alcance de audio (D-09) y dependencias explícitas `fastembed`/`onnxruntime` (D-14/D-15) | [[.ai-wiki/spec-multimodal-flows]] |
-| 8 | **Remediación TDD Adenda D SAD-16 (INV-A4/A5):** eliminar falso positivo de éxito en UI/DTO cuando `sub_batches_committed==0`/`chunks==0`; desacoplar compromiso base de degradaciones visuales en síncrono alta densidad; preservar cuarentena/retención y catálogo coherente | [[.ai-wiki/spec-phase4-a-ingest-integrity]] §11 |
-| 9 | **Remediación/diagnóstico TDD Adenda D SAD-17 (INV-B5):** instrumentar paquete de evidencia objetiva (fase/prefill/transporte/breaker/residencia) y gate de aceptación de cambios de cota; no aceptar incrementos anecdóticos de timeout | [[.ai-wiki/spec-phase4-b-qa-routing-resilience]] §12 |
+| 8 | **Cerrada** en `feat/phase4-d-addendum-v2-impl`: remediación TDD Adenda D SAD-16 (INV-A4/A5) validada con LM Studio real (§12.5) | [[.ai-wiki/spec-phase4-a-ingest-integrity]] §12.5 |
+| 9 | **Cerrada** en `feat/phase4-d-addendum-v2-impl`: paquete objetivo INV-B5 con persistencia selectiva y `rejected_timeout_shifted` (§13.1); queda como bloqueo de infraestructura la estabilidad del modelo/servidor LM Studio, no autorizado a incrementar `llm_router_read_timeout_seconds` | [[.ai-wiki/spec-phase4-b-qa-routing-resilience]] §13.1 |
 
 ---
 

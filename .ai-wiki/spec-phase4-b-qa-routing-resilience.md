@@ -202,3 +202,19 @@ La primera remediación fue retirada con la rama completa; al re-implementar se 
 | Pruebas | `tests/unit/domain/test_router_diagnostics.py`, `tests/unit/infrastructure/test_router_diagnostics_persistence.py`, `tests/unit/infrastructure/test_local_llm_adapter_router_diagnostics.py`, `tests/unit/application/test_orchestrate_agent_router_evidence.py` (turno sano ⇒ sin registro durable; turno degradado/contraste ⇒ persistido) |
 
 [[.ai-wiki/00-spec-matrix]]
+
+### 13.1 Implementación y validación funcional v2 (cierre TDD)
+
+**Anclas efectivas (bidireccionales):** `src/domain/models/router_diagnostics.py` (`RouterTurnEvidence`, `RouterTelemetrySnapshot`, `RouterPhaseLatency`, `RouterBreakerState`, `RoleResidencySnapshot`, `RouterContrastDecision`, taxonomías cerradas), `src/domain/services/router_evidence_policy.py` (`validate_evidence_package`, `classify_router_contrast` con `rejected_timeout_shifted`), `src/domain/ports/router_diagnostics.py` (ISP: `IRouterTelemetryProvider`, `IRouterEvidenceRecorder`, `IRouterEvidenceReader`), `src/infrastructure/persistence/router_diagnostics.py` (`FileRouterEvidenceStore` JSONL append-only + fsync por tenant), `src/infrastructure/adapters/local_llm_adapter.py` (`_CircuitBreaker.snapshot`, `router_telemetry_snapshot`, contadores pasivos de residencia y `router_latency` thread-local), `src/infrastructure/config/settings.py` (`router_contrast_mode`, `router_contrast_configuration_code`), `src/application/use_cases/orchestrate_agent.py` (`_capture_router_evidence`, log `ROUTER_EVIDENCE`), `src/application/dtos/agent_dtos.py` (`router_evidence`), `src/infrastructure/composition/root.py`.
+
+**Pruebas:** `tests/unit/domain/test_router_diagnostics.py`, `tests/unit/infrastructure/test_router_diagnostics_persistence.py`, `tests/unit/infrastructure/test_local_llm_adapter_router_diagnostics.py`, `tests/unit/application/test_orchestrate_agent_router_evidence.py` (6 turnos: degradado persistido, sano sin persistencia, sano en contraste persistido, rechazo de desplazamiento de timeout, separación de `evidence_absent`/`retrieval_error`).
+
+**Validación funcional real (LM Studio `http://172.24.224.1:1235/v1`, `qwen3-14b` / `qwen2.5-vl-7b-instruct`, entorno aislado):**
+
+- Turno con presupuesto gobernado de 20 s: `router_timeout` a `transport_ms=20007.2` frente a `budget_ms=20000.0` con `decision_produced=false`; reproduce el hallazgo original y confirma que la causa es agotamiento del enrutador, **no** `evidence_absent` ni fallo de recuperación.
+- `ROUTER_EVIDENCE` completo en log y JSONL particionado por tenant (`connect_ms`, `ttfb_ms`, `transport_ms`, `total_ms`, `budget_ms`, `prompt_chars`, `payload_bytes`, `breaker_state`, `breaker_failures`, `recovery_active`, `residency`, `sequential=true`, `single_tenant=true`, `effective_concurrency=1`). Residencia pasiva observada `text_resident=true`, `vision_resident=true`, `passive_checks=1`, `role_switches=0`.
+- Tras 3 fallos consecutivos: `breaker_state=open`, `breaker_recovery=true`, `breaker_recovery_s=60.0` (sin reintentos ni inferencia adicional).
+- **Contraste base/cambio en entorno real:** el cambio de cota no fue aceptado; el servidor devolvió HTTP 500 intermitente (`Model is unloaded` / `Internal Server Error`) tras el timeout, por lo que `classify_router_contrast` dictaminó `inconclusive` (nunca `accepted`). La regla `rejected_timeout_shifted` frente a desplazamiento de margen queda demostrada de forma determinista en `test_base_vs_shifted_timeout_contrast_is_rejected_as_non_resolutive`. **Bloqueo de infraestructura pendiente divulgado:** sin evidencia de recuperación observable ni estabilidad del modelo en LM Studio no se autoriza incrementar `llm_router_read_timeout_seconds`.
+- **Auditoría Zero-Log:** consultas marcadas (`ALFA_9941`, `BETA_7742`), texto de consulta y nombres de modelo/servidor ausentes de `ROUTER_EVIDENCE`, `ROUTER_FALLBACK`, `LLM_TRACE` y del JSONL durable.
+
+[[.ai-wiki/00-spec-matrix]]

@@ -27,6 +27,14 @@ from src.domain.exceptions.core_errors import (
     VisionReadinessError,
 )
 from src.domain.models.agent import OrchestratorDecision
+from src.domain.models.router_diagnostics import (
+    BREAKER_CLOSED,
+    BREAKER_OPEN,
+    RoleResidencySnapshot,
+    RouterBreakerState,
+    RouterPhaseLatency,
+    RouterTelemetrySnapshot,
+)
 from src.domain.models.service_status import (
     LLMServiceStatus,
     RoleAvailability,
@@ -36,6 +44,7 @@ from src.domain.models.service_status import (
 from src.domain.models.telemetry import LLMCallMetrics
 from src.domain.models.visual import ALLOWED_VISUAL_ASSET_SUFFIXES
 from src.domain.ports.llm_engine import ILLMEngine
+from src.domain.ports.router_diagnostics import IRouterTelemetryProvider
 from src.domain.ports.vision_readiness import IVisionReadinessProvider
 from src.domain.services.vision_readiness import (
     DEFAULT_VISION_ROLE_ESTIMATED_MB,
@@ -288,6 +297,17 @@ class _CircuitBreaker:
         if self._consecutive_failures >= self._failure_threshold:
             self._open_until = time.monotonic() + self._recovery_seconds
 
+    def snapshot(self) -> RouterBreakerState:
+        """Expose closed, Zero-Log breaker state without leaking request details."""
+        now = time.monotonic()
+        recovery_active = self._open_until is not None and now < self._open_until
+        return RouterBreakerState(
+            state=BREAKER_OPEN if recovery_active else BREAKER_CLOSED,
+            consecutive_failures=self._consecutive_failures,
+            recovery_active=recovery_active,
+            recovery_seconds=max(0.0, (self._open_until or now) - now) if recovery_active else 0.0,
+        )
+
 
 @dataclass(frozen=True)
 class _PreparedImage:
@@ -324,7 +344,7 @@ class _ImageBudget:
         )
 
 
-class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
+class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider, IRouterTelemetryProvider):
     def __init__(
         self,
         settings: Settings | None = None,
@@ -428,6 +448,27 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
         self._local.metrics = None
         return metrics
 
+    def router_telemetry_snapshot(self) -> RouterTelemetrySnapshot:
+        """Return an immutable, Zero-Log diagnostic snapshot of this turn."""
+        local = self._local
+        return RouterTelemetrySnapshot(
+            latency=getattr(local, "router_latency", None)
+            or RouterPhaseLatency(
+                timeout_budget_seconds=float(self._router_timeout[1]),
+                router_prompt_chars=len(self._router_prompt()),
+            ),
+            breaker=self._router_breaker.snapshot(),
+            residency=RoleResidencySnapshot(
+                text_resident=bool(getattr(local, "text_resident", False)),
+                vision_resident=bool(getattr(local, "vision_resident", False)),
+                passive_checks=int(getattr(local, "passive_checks", 0)),
+                role_switches=int(getattr(local, "role_switches", 0)),
+            ),
+            sequential=True,
+            single_tenant=True,
+            effective_concurrency=1,
+        )
+
     def _acquire_slot(self) -> float:
         started = time.perf_counter()
         if not self._semaphore.acquire(timeout=self._queue_timeout):
@@ -464,6 +505,7 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
 
     def check_role_availability(self) -> LLMServiceStatus:
         """Passive role probe: one GET /models, no inference, no role switch."""
+        self._local.passive_checks = int(getattr(self._local, "passive_checks", 0)) + 1
         try:
             response = self._session.get(f"{self._endpoint}/models", timeout=3)
         except requests.exceptions.Timeout:
@@ -509,10 +551,13 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
                 vision=RoleAvailability(ServiceRole.VISION, False, reason),
             )
 
-        return LLMServiceStatus(
+        status = LLMServiceStatus(
             text=self._role_from_models(ServiceRole.TEXT, self._model_chat, model_ids),
             vision=self._role_from_models(ServiceRole.VISION, self._model_vision, model_ids),
         )
+        self._local.text_resident = status.text.available
+        self._local.vision_resident = status.vision.available
+        return status
 
     @staticmethod
     def _extract_model_ids(payload: object) -> set[str] | None:
@@ -562,6 +607,7 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
         if lifecycle is None:
             return nullcontext()
         result: AbstractContextManager[None] = lifecycle.activate(role, model_name)
+        self._local.role_switches = int(getattr(self._local, "role_switches", 0)) + 1
         return result
 
     # --- Router --------------------------------------------------------
@@ -575,6 +621,8 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
         status = "ok"
         output_tokens: int | None = None
         payload_bytes = 0
+        transport_seconds = 0.0
+        ttfb_seconds = 0.0
         acquired = False
 
         try:
@@ -609,6 +657,7 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
             payload_bytes = len(json.dumps(payload).encode("utf-8"))
             url = f"{self._endpoint}/chat/completions"
 
+            post_started = time.perf_counter()
             try:
                 response = self._session.post(
                     url,
@@ -616,8 +665,11 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
                     headers=self._headers,
                     timeout=self._router_timeout,
                 )
+                ttfb_seconds = time.perf_counter() - post_started
+                transport_seconds = ttfb_seconds
                 response.raise_for_status()
             except requests.exceptions.Timeout as exc:
+                transport_seconds = time.perf_counter() - post_started
                 status = "timeout"
                 self._router_breaker.record_failure()
                 raise LLMInferenceError("Timeout en el enrutador del LLM local.", exc) from exc
@@ -662,14 +714,27 @@ class LocalLLMAdapter(ILLMEngine, IVisionReadinessProvider):
         finally:
             if acquired:
                 self._release_slot()
+            total_seconds = time.perf_counter() - started
+            self._local.router_latency = RouterPhaseLatency(
+                connect_seconds=0.0,
+                ttfb_seconds=ttfb_seconds,
+                transport_seconds=transport_seconds,
+                total_seconds=total_seconds,
+                timeout_budget_seconds=float(self._router_timeout[1]),
+                role_activation_seconds=0.0,
+                router_prompt_chars=len(self._router_prompt()),
+                payload_bytes=payload_bytes,
+            )
             self._record_metrics(
                 LLMCallMetrics(
                     operation="route",
                     status=status,
-                    total_seconds=time.perf_counter() - started,
+                    total_seconds=total_seconds,
                     queue_wait_seconds=queue_wait,
                     payload_bytes=payload_bytes,
                     output_tokens=output_tokens,
+                    transport_seconds=transport_seconds,
+                    ttfb_seconds=ttfb_seconds,
                 )
             )
 

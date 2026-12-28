@@ -1,4 +1,5 @@
 # Spec anchor: [[spec-legacy-baseline]] · [[spec-local-environment]]
+# Spec anchor: [[spec-phase4-b-qa-routing-resilience]] §13
 # src/infrastructure/composition/root.py
 from dataclasses import dataclass
 
@@ -20,6 +21,7 @@ from src.infrastructure.persistence.ingestion_manifest import (
     FileManifestStore,
     ManifestIntegrityVerifier,
 )
+from src.infrastructure.persistence.router_diagnostics import FileRouterEvidenceStore
 
 
 @dataclass
@@ -90,6 +92,10 @@ class CompositionRoot:
             settings=self.settings,
             coverage_reader=MetadataVisualCoverageReader(),
             readiness_provider=llm,
+            router_telemetry_provider=llm,
+            router_evidence_recorder=FileRouterEvidenceStore(self.settings),
+            contrast_mode=self.settings.router_contrast_mode,
+            contrast_configuration_code=self.settings.router_contrast_configuration_code,
         )
         manage_sources_uc = ManageSourcesUseCase(repository=vector_repo, settings=self.settings)
 

@@ -231,18 +231,33 @@ class UserInterfaceApplication:
             yield "Error durante la ingesta: resultado no disponible."
             return
 
+        projection_state = getattr(result, "projection_state", "not_loaded")
+        loaded = projection_state == "loaded"
+        completion_state = getattr(result, "completion_state", "unknown")
+        reason_code = getattr(result, "reason_code", "none")
+        visual_coverage = getattr(result, "visual_coverage", "unknown")
+        visual_degraded = getattr(result, "visual_degraded", 0)
+        visual_deferred = getattr(result, "visual_deferred", 0)
+        sub_batches_committed = getattr(result, "sub_batches_committed", 0)
+        retention_state = getattr(result, "retention_state", "none")
+        accounting = getattr(result, "accounting", "unknown")
         lines = [
             f"Documentos procesados: {result.documents_processed}",
             f"Fragmentos indexados: {result.chunks_indexed}",
             f"Duplicados omitidos: {result.skipped_duplicates}",
             f"Archivos fallidos: {len(result.failed_files)}",
             f"Tiempo total: {result.duration_seconds:.2f}s",
+            f"Estado terminal: {completion_state}",
+            f"Catalogo: {'cargado' if loaded else 'no cargado'}",
+            f"Exito: {'si' if loaded else 'no'}",
+            f"Motivo: {reason_code}",
+            f"Retencion: {retention_state}",
+            f"Cuadratura: {accounting}",
+            f"Sub-lotes comprometidos: {sub_batches_committed}",
+            f"Cobertura visual: {visual_coverage}",
+            f"Items visuales degradados: {visual_degraded}",
+            f"Items visuales diferidos: {visual_deferred}",
         ]
-        if result.failed_files:
-            lines.append("")
-            lines.append("Errores por archivo:")
-            for failed in result.failed_files:
-                lines.append(f"- {failed}")
         yield "\n".join(lines)
 
     def build_interface(self) -> gr.Blocks:
